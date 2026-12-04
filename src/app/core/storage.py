@@ -75,5 +75,21 @@ class ObjectStorage:
             ContentType=content_type,
         )
 
+    def download_to_file(self, object_key: str, local_path: str) -> None:
+        self._internal.download_file(self.bucket, object_key, local_path)
+
+    def upload_file(
+        self,
+        local_path: str,
+        object_key: str,
+        content_type: str = "application/octet-stream",
+    ) -> None:
+        self._internal.upload_file(
+            local_path,
+            self.bucket,
+            object_key,
+            ExtraArgs={"ContentType": content_type},
+        )
+
 
 storage = ObjectStorage()

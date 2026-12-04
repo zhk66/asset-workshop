@@ -20,11 +20,13 @@
           </template>
         </el-table-column>
         <el-table-column prop="usage_count" label="使用次" width="75" />
-        <el-table-column label="操作" width="270">
+        <el-table-column label="操作" width="380">
           <template #default="{ row }">
-            <el-button link type="primary" @click="previewAsset(row.id)">在线预览</el-button>
-            <el-button link type="warning" @click="runBreakdown(row)">AI 爆款拆解</el-button>
-            <el-button link type="success" @click="openTaskModal(row)">派单 / 开放单</el-button>
+            <el-button link type="primary" @click="previewAsset(row.id)">预览</el-button>
+            <el-button link type="warning" @click="runBreakdown(row)">AI拆解</el-button>
+            <el-button link type="info" @click="openClipModal(row)">截片段</el-button>
+            <el-button link type="primary" @click="openBgmExtractModal(row)">抽BGM</el-button>
+            <el-button link type="success" @click="openTaskModal(row)">派单</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -56,16 +58,49 @@
       </el-table>
     </el-tab-pane>
 
-    <el-tab-pane label="腾讯广告看板 & 拒审报表" name="ads">
-      <el-alert
-        title="等待腾讯广告真实报表样本对齐表头"
-        type="info"
-        description="PostgreSQL 投放与拒审全套表结构（ad_accounts / asset_ad_bindings / ad_daily_metrics / ad_reject_logs / banned_words）已就绪。收到你的腾讯广告 Excel/CSV 样本后立即接入精准解析器、单条消耗曲线与拒审点动态概率看板。"
-        show-icon
-        :closable="false"
-      />
+    <el-tab-pane label="腾讯广告实时拒审 & 消耗看板" name="ads">
+      <TencentAdsMonitorTab />
     </el-tab-pane>
   </el-tabs>
+
+  <!-- MP4 截取 15-30s 片段弹窗 -->
+  <el-dialog v-model="clipDialog" title="FFmpeg 截取候选片段（建议 15s–30s）" width="440px">
+    <el-form :model="clipForm" label-width="85px">
+      <el-form-item label="片段标题"><el-input v-model="clipForm.title" /></el-form-item>
+      <el-form-item label="起始秒"><el-input-number v-model="clipForm.start_sec" :min="0" :step="1" /></el-form-item>
+      <el-form-item label="结束秒"><el-input-number v-model="clipForm.end_sec" :min="1" :step="1" /></el-form-item>
+      <el-form-item label="建议槽位">
+        <el-select v-model="clipForm.slot_hint" style="width: 100%">
+          <el-option v-for="s in ['01','02','03','04','05','06','07']" :key="s" :label="`${s} 号位`" :value="s" />
+        </el-select>
+      </el-form-item>
+    </el-form>
+    <template #footer>
+      <el-button @click="clipDialog = false">取消</el-button>
+      <el-button type="primary" :loading="mediaBusy" @click="submitClip">开始截取并入库</el-button>
+    </template>
+  </el-dialog>
+
+  <!-- MP4 提取纯音频入 BGM 库弹窗 -->
+  <el-dialog v-model="bgmDialog" title="从 MP4 提取纯音频入 BGM 库" width="440px">
+    <el-form :model="bgmForm" label-width="85px">
+      <el-form-item label="BGM 名称"><el-input v-model="bgmForm.title" /></el-form-item>
+      <el-form-item label="适用类型">
+        <el-select v-model="bgmForm.video_type" style="width: 100%">
+          <el-option label="痛点养护" value="痛点养护" />
+          <el-option label="效果反差" value="效果反差" />
+          <el-option label="避坑科普" value="避坑科普" />
+          <el-option label="场景代入" value="场景代入" />
+          <el-option label="福利驱动" value="福利驱动" />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="情绪风格"><el-input v-model="bgmForm.mood" placeholder="如：温和信任 / 紧凑抓人" /></el-form-item>
+    </el-form>
+    <template #footer>
+      <el-button @click="bgmDialog = false">取消</el-button>
+      <el-button type="primary" :loading="mediaBusy" @click="submitExtractBgm">提取并入库</el-button>
+    </template>
+  </el-dialog>
 
   <!-- 登记素材弹窗 -->
   <el-dialog v-model="uploadDialog" title="上传素材至 MinIO（直传不经过后端）" width="480px">
@@ -133,6 +168,7 @@ import type { UserInfo } from "../stores/auth";
 import ViralBreakdownTab from "../components/ViralBreakdownTab.vue";
 import ScriptRiskStudioTab from "../components/ScriptRiskStudioTab.vue";
 import BatchProductionTab from "../components/BatchProductionTab.vue";
+import TencentAdsMonitorTab from "../components/TencentAdsMonitorTab.vue";
 
 const activeTab = ref("assets");
 const keyword = ref("");
@@ -164,6 +200,53 @@ const newTask = reactive({
 
 const previewDialog = ref(false);
 const previewUrl = ref("");
+
+const mediaBusy = ref(false);
+const clipDialog = ref(false);
+const clipForm = reactive({ source_asset_id: 0, title: "", start_sec: 0, end_sec: 20, slot_hint: "01" });
+const bgmDialog = ref(false);
+const bgmForm = reactive({ source_asset_id: 0, title: "", video_type: "痛点养护", mood: "温和信任" });
+
+function openClipModal(asset: any) {
+  clipForm.source_asset_id = asset.id;
+  clipForm.title = `${asset.title}-片段(0-20s)`;
+  clipForm.start_sec = 0;
+  clipForm.end_sec = 20;
+  clipDialog.value = true;
+}
+
+async function submitClip() {
+  mediaBusy.value = true;
+  try {
+    const res = await apiRequest<any>("/media/clip-segment", { method: "POST", body: JSON.stringify(clipForm) });
+    ElMessage.success(`截取成功（时长 ${res.duration_sec}s），已入库为候选片段`);
+    clipDialog.value = false;
+    await loadAssets();
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "截取失败");
+  } finally {
+    mediaBusy.value = false;
+  }
+}
+
+function openBgmExtractModal(asset: any) {
+  bgmForm.source_asset_id = asset.id;
+  bgmForm.title = `${asset.title}-提取BGM`;
+  bgmDialog.value = true;
+}
+
+async function submitExtractBgm() {
+  mediaBusy.value = true;
+  try {
+    const res = await apiRequest<any>("/media/extract-bgm", { method: "POST", body: JSON.stringify(bgmForm) });
+    ElMessage.success(`音频提取成功（${res.duration_sec}s），已加入 BGM 库`);
+    bgmDialog.value = false;
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "提取失败");
+  } finally {
+    mediaBusy.value = false;
+  }
+}
 
 function onFileSelect(e: Event) {
   const input = e.target as HTMLInputElement;

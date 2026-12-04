@@ -41,6 +41,10 @@ class Settings(BaseSettings):
 
     tencent_ads_client_id: str = ""
     tencent_ads_client_secret: str = ""
+    tencent_ads_access_token: str = ""
+    tencent_ads_webhook_secret: str = "aw-tencent-webhook-dev-secret"
+    ffmpeg_bin: str = "ffmpeg"
+    ffprobe_bin: str = "ffprobe"
 
 
 @lru_cache

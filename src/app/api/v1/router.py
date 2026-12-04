@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.v1 import (
+    ads,
     analyses,
     assets,
     auth,
@@ -9,6 +10,7 @@ from app.api.v1 import (
     bgm,
     frameworks,
     health,
+    media,
     remix,
     scripts,
     tasks,
@@ -28,3 +30,5 @@ api_router.include_router(scripts.router)
 api_router.include_router(tasks.router)
 api_router.include_router(remix.router)
 api_router.include_router(batches.router)
+api_router.include_router(ads.router)
+api_router.include_router(media.router)
