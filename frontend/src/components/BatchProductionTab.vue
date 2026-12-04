@@ -3,8 +3,8 @@
     <el-card shadow="never" style="margin-bottom: 16px">
       <template #header>
         <div class="head-row">
-          <span>并发批产任务发起（同音轨多画面对口型 / 参考改背景滤镜 / A–G 100s–180s 混剪）</span>
-          <el-tag type="info" size="small">硬约束：成片总长 100s–180s（1分40秒～3分钟）</el-tag>
+          <span>并发批产与 A–G 真实 FFmpeg 混剪工作台</span>
+          <el-tag type="info" size="small">默认时长硬约束：100s–180s（1分40秒～3分钟）</el-tag>
         </div>
       </template>
 
@@ -16,19 +16,65 @@
           <el-col :span="8">
             <el-form-item label="批产模式">
               <el-select v-model="batchForm.batch_type" style="width: 100%">
+                <el-option label="A–G 七槽位真实 FFmpeg 混剪" value="slot_remix" />
                 <el-option label="同音轨多画面对口型并发" value="lipsync_multi_scene" />
-                <el-option label="A–G 七槽位汉明混剪" value="slot_remix" />
               </el-select>
             </el-form-item>
           </el-col>
           <el-col :span="8">
-            <el-form-item label="并发产出条数">
+            <el-form-item label="目标条数">
               <el-input-number v-model="batchForm.count" :min="1" :max="20" style="width: 100%" />
             </el-form-item>
           </el-col>
         </el-row>
 
-        <el-row :gutter="16">
+        <!-- A-G 七槽位自由配料区 -->
+        <div v-if="batchForm.batch_type === 'slot_remix'" class="slot-box">
+          <div class="slot-head">
+            <span><strong>A–G（01–07）自由配料池</strong>（以引用代替物理复制，单条成片自动防重复）</span>
+            <div style="display: flex; gap: 10px; align-items: center">
+              <span>汉明距离 ≥</span>
+              <el-input-number v-model="batchForm.min_hamming" :min="1" :max="7" size="small" style="width: 90px" />
+              <el-switch v-model="batchForm.enforce_duration_guard" active-text="100s–180s守卫" />
+              <el-button size="small" type="warning" plain @click="runPreflight">剪前预检</el-button>
+            </div>
+          </div>
+
+          <el-row :gutter="10">
+            <el-col v-for="slot in SLOTS" :key="slot" :span="6" style="margin-bottom: 8px">
+              <div class="slot-label">{{ slot }} 号位候选片段</div>
+              <el-select
+                v-model="slotPools[slot]"
+                multiple
+                collapse-tags
+                filterable
+                placeholder="选候选片段"
+                style="width: 100%"
+              >
+                <el-option
+                  v-for="a in clipAssets"
+                  :key="a.id"
+                  :label="`#${a.id} ${a.title} (${a.duration_sec ?? '?'}s)`"
+                  :value="a.id"
+                />
+              </el-select>
+            </el-col>
+          </el-row>
+
+          <el-alert
+            v-if="preflight"
+            :type="preflight.ok ? 'success' : 'error'"
+            :title="preflight.ok ? `剪前预检通过：已生成 ${preflight.generated_count} 组严格满足汉明距离 ≥ ${preflight.min_hamming_distance} 的无重组合` : '剪前预检未通过'"
+            show-icon
+            :closable="false"
+            style="margin-top: 8px"
+          >
+            <div v-for="(err, i) in preflight.errors" :key="'e' + i" style="font-size: 12px; color: #dc2626">• {{ err }}</div>
+            <div v-for="(w, i) in preflight.warnings" :key="'w' + i" style="font-size: 12px">• {{ w }}</div>
+          </el-alert>
+        </div>
+
+        <el-row :gutter="16" style="margin-top: 10px">
           <el-col :span="8">
             <el-form-item label="防查重滤镜">
               <el-select v-model="batchForm.color_filter" style="width: 100%">
@@ -40,20 +86,22 @@
             </el-form-item>
           </el-col>
           <el-col :span="8">
-            <el-form-item label="改背景指令">
-              <el-input v-model="batchForm.background_prompt" placeholder="如：将背景改为明亮家居客厅/阳台" />
+            <el-form-item label="混入 BGM (可选)">
+              <el-select v-model="batchForm.bgm_track_id" clearable placeholder="不混入 BGM" style="width: 100%">
+                <el-option v-for="b in bgmTracks" :key="b.id" :label="`${b.title} (${b.video_type})`" :value="b.id" />
+              </el-select>
             </el-form-item>
           </el-col>
           <el-col :span="8">
-            <el-form-item label="产品替换/贴片">
-              <el-input v-model="batchForm.product_replace_prompt" placeholder="如：替换为新款蓝盒包装 + 右上角贴片" />
+            <el-form-item label="改景/贴片备注">
+              <el-input v-model="batchForm.background_prompt" placeholder="如：改明亮客厅背景 + 贴片" />
             </el-form-item>
           </el-col>
         </el-row>
 
         <div class="action-bar">
           <el-checkbox v-model="batchForm.simulate_one_failure">
-            内测演练：模拟第 1 条渲染失败（便于体验失败列表与一键全部重跑）
+            内测演练：模拟第 1 条渲染失败（便于验证失败列表与一键全部重跑）
           </el-checkbox>
           <el-button type="primary" :loading="submitting" @click="submitBatch">一键发起批量并发生产</el-button>
         </div>
@@ -66,7 +114,7 @@
           <template #header>
             <div class="head-row">
               <span>生产批次列表</span>
-              <el-button size="small" @click="loadBatches">刷新</el-button>
+              <el-button size="small" @click="loadAll">刷新</el-button>
             </div>
           </template>
           <el-table :data="batches" size="small" highlight-current-row @current-change="selectBatch">
@@ -119,23 +167,24 @@
           </el-alert>
 
           <el-table :data="detail.jobs" size="small" stripe>
-            <el-table-column prop="id" label="子任务ID" width="85" />
-            <el-table-column label="状态" width="95">
+            <el-table-column prop="id" label="子任务ID" width="80" />
+            <el-table-column label="状态" width="90">
               <template #default="{ row }">
                 <el-tag :type="row.status === 'succeeded' ? 'success' : 'danger'" size="small">{{ row.status }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="retry_count" label="重试" width="60" />
-            <el-table-column prop="output_title" label="成片标题" min-width="160" show-overflow-tooltip />
-            <el-table-column label="下载" width="80">
+            <el-table-column prop="retry_count" label="重试" width="55" />
+            <el-table-column prop="output_title" label="成片标题" min-width="150" show-overflow-tooltip />
+            <el-table-column label="预览 / 下载" width="130">
               <template #default="{ row }">
-                <a v-if="row.download_url" :href="row.download_url" target="_blank" rel="noopener">下载</a>
+                <el-button v-if="row.download_url" link type="primary" size="small" @click="openPreview(row.download_url)">预览</el-button>
+                <a v-if="row.download_url" :href="row.download_url" target="_blank" rel="noopener" style="margin-left: 6px">下载</a>
                 <span v-else>-</span>
               </template>
             </el-table-column>
           </el-table>
         </el-card>
-        <el-empty v-else description="选择左侧批次查看任务明细、失败重跑与批量下载" />
+        <el-empty v-else description="选择左侧批次查看任务明细、失败重跑与在线预览" />
       </el-col>
     </el-row>
 
@@ -153,6 +202,10 @@
         </el-table>
       </div>
     </el-dialog>
+
+    <el-dialog v-model="previewDialog" title="成片在线流式预览" width="640px" @closed="previewUrl = ''">
+      <video v-if="previewUrl" :src="previewUrl" controls style="width: 100%; max-height: 460px; background: #000" />
+    </el-dialog>
   </div>
 </template>
 
@@ -161,25 +214,46 @@ import { onMounted, reactive, ref } from "vue";
 import { ElMessage } from "element-plus";
 import { apiRequest } from "../api/client";
 
+const SLOTS = ["01", "02", "03", "04", "05", "06", "07"] as const;
+
 const submitting = ref(false);
 const retrying = ref(false);
 const batches = ref<any[]>([]);
 const detail = ref<any | null>(null);
+const clipAssets = ref<any[]>([]);
+const bgmTracks = ref<any[]>([]);
+const preflight = ref<any | null>(null);
+
 const dlDialog = ref(false);
 const manifest = ref<any | null>(null);
+const previewDialog = ref(false);
+const previewUrl = ref("");
 
-const batchForm = reactive({
-  name: "膝盖贴-同音轨多画面并发批次",
-  batch_type: "lipsync_multi_scene",
-  count: 4,
-  color_filter: "warm_clean",
-  background_prompt: "明亮家居客厅背景，柔和自然光",
-  product_replace_prompt: "替换为新版蓝盒包装 + 右上角限时贴片",
-  simulate_one_failure: true,
+const slotPools = reactive<Record<string, number[]>>({
+  "01": [], "02": [], "03": [], "04": [], "05": [], "06": [], "07": [],
 });
 
-async function loadBatches() {
-  batches.value = await apiRequest<any[]>("/batches");
+const batchForm = reactive({
+  name: "A-G 真实混剪并发批次",
+  batch_type: "slot_remix",
+  count: 3,
+  min_hamming: 4,
+  enforce_duration_guard: true,
+  color_filter: "warm_clean",
+  bgm_track_id: null as number | null,
+  background_prompt: "",
+  simulate_one_failure: false,
+});
+
+async function loadAll() {
+  const [bList, aRes, bgms] = await Promise.all([
+    apiRequest<any[]>("/batches"),
+    apiRequest<{ items: any[] }>("/assets?page_size=100"),
+    apiRequest<any[]>("/bgm"),
+  ]);
+  batches.value = bList;
+  clipAssets.value = aRes.items;
+  bgmTracks.value = bgms;
   if (!detail.value && batches.value.length > 0) {
     await selectBatch(batches.value[0]);
   }
@@ -190,15 +264,49 @@ async function selectBatch(row: any | null) {
   detail.value = await apiRequest<any>(`/batches/${row.id}`);
 }
 
+async function runPreflight() {
+  try {
+    preflight.value = await apiRequest<any>("/remix/preflight", {
+      method: "POST",
+      body: JSON.stringify({
+        slot_pools: slotPools,
+        requested_count: batchForm.count,
+        min_hamming_distance: batchForm.min_hamming,
+        enforce_duration_guard: batchForm.enforce_duration_guard,
+      }),
+    });
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "预检失败");
+  }
+}
+
 async function submitBatch() {
   submitting.value = true;
   try {
-    const specs = Array.from({ length: batchForm.count }, (_, idx) => ({
-      variant_index: idx + 1,
-      avatar_scene: `底板场景-${idx + 1}`,
-      duration_sec: 120 + idx * 8,
-      simulate_fail_once: batchForm.simulate_one_failure && idx === 0,
-    }));
+    let specs: any[] = [];
+    if (batchForm.batch_type === "slot_remix") {
+      if (!preflight.value) {
+        await runPreflight();
+      }
+      if (!preflight.value?.ok || !preflight.value.combinations?.length) {
+        ElMessage.warning("请先在 A–G 槽位配齐候选片段并通过剪前预检");
+        return;
+      }
+      specs = preflight.value.combinations.map((combo: any, idx: number) => ({
+        ...combo,
+        bgm_track_id: batchForm.bgm_track_id,
+        simulate_fail_once: batchForm.simulate_one_failure && idx === 0,
+      }));
+    } else {
+      specs = Array.from({ length: batchForm.count }, (_, idx) => ({
+        variant_index: idx + 1,
+        avatar_scene: `底板场景-${idx + 1}`,
+        duration_sec: 120 + idx * 8,
+        bgm_track_id: batchForm.bgm_track_id,
+        simulate_fail_once: batchForm.simulate_one_failure && idx === 0,
+      }));
+    }
+
     const created = await apiRequest<any>("/batches", {
       method: "POST",
       body: JSON.stringify({
@@ -209,13 +317,12 @@ async function submitBatch() {
           transcode_h264_9_16: true,
           color_filter: batchForm.color_filter,
           background_prompt: batchForm.background_prompt,
-          product_replace_prompt: batchForm.product_replace_prompt,
         },
       }),
     });
-    ElMessage.success("批次已执行完成");
+    ElMessage.success(`批次执行结束：成功 ${created.succeeded_jobs} / 失败 ${created.failed_jobs}`);
     detail.value = created;
-    await loadBatches();
+    await loadAll();
   } catch (err: any) {
     ElMessage.error(err?.detail || "发起批次失败");
   } finally {
@@ -229,7 +336,7 @@ async function retryFailed() {
   try {
     detail.value = await apiRequest<any>(`/batches/${detail.value.id}/retry-failed`, { method: "POST" });
     ElMessage.success(`已一键重跑 ${detail.value.retried_count} 条失败任务`);
-    await loadBatches();
+    await loadAll();
   } catch (err: any) {
     ElMessage.error(err?.detail || "重跑失败");
   } finally {
@@ -243,7 +350,12 @@ async function openDownloadManifest() {
   dlDialog.value = true;
 }
 
-onMounted(loadBatches);
+function openPreview(url: string) {
+  previewUrl.value = url;
+  previewDialog.value = true;
+}
+
+onMounted(loadAll);
 </script>
 
 <style scoped>
@@ -251,6 +363,25 @@ onMounted(loadBatches);
   display: flex;
   justify-content: space-between;
   align-items: center;
+}
+.slot-box {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 10px;
+}
+.slot-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.slot-label {
+  font-size: 12px;
+  color: #475569;
+  margin-bottom: 4px;
 }
 .action-bar {
   display: flex;

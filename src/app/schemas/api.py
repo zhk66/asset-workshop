@@ -114,6 +114,10 @@ class TaskCreateRequest(BaseModel):
     assigned_to: int | None = None
 
 
+class TaskSubmitOutputRequest(BaseModel):
+    output_asset_id: int
+
+
 class TaskOut(BaseModel):
     id: int
     team_id: int
@@ -121,6 +125,8 @@ class TaskOut(BaseModel):
     description: str | None
     asset_id: int
     asset_title: str | None = None
+    output_asset_id: int | None = None
+    output_asset_title: str | None = None
     task_mode: str
     status: str
     created_by: int

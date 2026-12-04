@@ -7,7 +7,7 @@ from app.core.security import get_current_user, require_roles
 from app.models.asset import Asset
 from app.models.auth import User, UserRole
 from app.models.task import AssetClaim, Task
-from app.schemas.api import TaskCreateRequest, TaskOut
+from app.schemas.api import TaskCreateRequest, TaskOut, TaskSubmitOutputRequest
 from app.services.claim_lock import claim_task_with_idempotent_lock, release_task_claim
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
@@ -16,7 +16,7 @@ router = APIRouter(prefix="/tasks", tags=["tasks"])
 async def _enrich_tasks(db: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     if not tasks:
         return []
-    asset_ids = list({t.asset_id for t in tasks})
+    asset_ids = list({t.asset_id for t in tasks} | {t.output_asset_id for t in tasks if t.output_asset_id is not None})
     user_ids = list({t.assigned_to for t in tasks if t.assigned_to is not None})
 
     assets_map: dict[int, Asset] = {}
@@ -29,9 +29,10 @@ async def _enrich_tasks(db: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         u_res = await db.execute(select(User.id, User.display_name).where(User.id.in_(user_ids)))
         users_map = {row[0]: row[1] for row in u_res.all()}
 
+    source_asset_ids = list({t.asset_id for t in tasks})
     c_res = await db.execute(
         select(AssetClaim.asset_id, func.count(AssetClaim.id))
-        .where(AssetClaim.asset_id.in_(asset_ids), AssetClaim.status == "active")
+        .where(AssetClaim.asset_id.in_(source_asset_ids), AssetClaim.status == "active")
         .group_by(AssetClaim.asset_id)
     )
     claim_counts = {row[0]: int(row[1]) for row in c_res.all()}
@@ -39,8 +40,10 @@ async def _enrich_tasks(db: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     results: list[TaskOut] = []
     for t in tasks:
         asset = assets_map.get(t.asset_id)
+        out_asset = assets_map.get(t.output_asset_id) if t.output_asset_id else None
         out = TaskOut.model_validate(t)
         out.asset_title = asset.title if asset else None
+        out.output_asset_title = out_asset.title if out_asset else None
         out.assigned_name = users_map.get(t.assigned_to) if t.assigned_to else None
         out.active_asset_claims = claim_counts.get(t.asset_id, 0)
         out.max_asset_claims = asset.max_concurrent_claims if asset else 2
@@ -133,5 +136,24 @@ async def release_task(
     db: AsyncSession = Depends(get_db),
 ) -> TaskOut:
     task = await release_task_claim(db, task_id=task_id, user=current_user, complete=complete)
+    enriched = await _enrich_tasks(db, [task])
+    return enriched[0]
+
+
+@router.post("/{task_id}/submit-output", response_model=TaskOut)
+async def submit_task_output(
+    task_id: int,
+    payload: TaskSubmitOutputRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TaskOut:
+    """Editor binds an uploaded finished MP4 asset to the task, submits it, and releases the claim lock."""
+    task = await release_task_claim(
+        db,
+        task_id=task_id,
+        user=current_user,
+        complete=True,
+        output_asset_id=payload.output_asset_id,
+    )
     enriched = await _enrich_tasks(db, [task])
     return enriched[0]

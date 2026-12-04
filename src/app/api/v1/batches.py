@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import require_roles
+from app.core.security import get_current_user
 from app.core.storage import storage
 from app.models.asset import Asset
 from app.models.auth import User, UserRole
@@ -80,16 +80,31 @@ async def _load_enriched_jobs(db: AsyncSession, jobs: list[RenderJob]) -> list[d
     return [_serialize_job(j, assets_map.get(j.output_asset_id or -1)) for j in jobs]
 
 
+async def _get_accessible_batch(db: AsyncSession, batch_id: int, user: User) -> RenderBatch:
+    res = await db.execute(
+        select(RenderBatch).where(
+            RenderBatch.id == batch_id,
+            RenderBatch.team_id == user.team_id,
+        )
+    )
+    batch = res.scalar_one_or_none()
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批次不存在")
+    if user.role == UserRole.EDITOR.value and batch.created_by != user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="剪辑仅可查看或操作自己发起的制作批次")
+    return batch
+
+
 @router.get("")
 async def list_batches(
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict]:
+    stmt = select(RenderBatch).where(RenderBatch.team_id == current_user.team_id)
+    if current_user.role == UserRole.EDITOR.value:
+        stmt = stmt.where(RenderBatch.created_by == current_user.id)
     res = await db.execute(
-        select(RenderBatch)
-        .where(RenderBatch.team_id == current_user.team_id)
-        .order_by(RenderBatch.created_at.desc(), RenderBatch.id.desc())
-        .limit(50)
+        stmt.order_by(RenderBatch.created_at.desc(), RenderBatch.id.desc()).limit(50)
     )
     return [_serialize_batch(b) for b in res.scalars().all()]
 
@@ -97,7 +112,7 @@ async def list_batches(
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_batch(
     payload: BatchCreateRequest,
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     batch, jobs = await create_and_run_batch(
@@ -116,19 +131,10 @@ async def create_batch(
 @router.get("/{batch_id}")
 async def get_batch_detail(
     batch_id: int,
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    res = await db.execute(
-        select(RenderBatch).where(
-            RenderBatch.id == batch_id,
-            RenderBatch.team_id == current_user.team_id,
-        )
-    )
-    batch = res.scalar_one_or_none()
-    if batch is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批次不存在")
-
+    batch = await _get_accessible_batch(db, batch_id, current_user)
     j_res = await db.execute(
         select(RenderJob)
         .where(RenderJob.batch_id == batch.id)
@@ -141,19 +147,10 @@ async def get_batch_detail(
 @router.post("/{batch_id}/retry-failed")
 async def retry_failed_batch_jobs(
     batch_id: int,
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    res = await db.execute(
-        select(RenderBatch).where(
-            RenderBatch.id == batch_id,
-            RenderBatch.team_id == current_user.team_id,
-        )
-    )
-    batch = res.scalar_one_or_none()
-    if batch is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批次不存在")
-
+    batch = await _get_accessible_batch(db, batch_id, current_user)
     batch, jobs, retried_count = await retry_failed_jobs_in_batch(db, batch, current_user)
     enriched = await _load_enriched_jobs(db, jobs)
     data = _serialize_batch(batch, enriched)
@@ -164,19 +161,10 @@ async def retry_failed_batch_jobs(
 @router.get("/{batch_id}/download-manifest")
 async def batch_download_manifest(
     batch_id: int,
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    res = await db.execute(
-        select(RenderBatch).where(
-            RenderBatch.id == batch_id,
-            RenderBatch.team_id == current_user.team_id,
-        )
-    )
-    batch = res.scalar_one_or_none()
-    if batch is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批次不存在")
-
+    batch = await _get_accessible_batch(db, batch_id, current_user)
     j_res = await db.execute(
         select(RenderJob, Asset)
         .join(Asset, Asset.id == RenderJob.output_asset_id)

@@ -46,7 +46,7 @@ class ConcatVideosRequest(BaseModel):
 @router.post("/extract-bgm", status_code=status.HTTP_201_CREATED)
 async def api_extract_bgm_from_mp4(
     payload: ExtractBgmRequest,
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     res = await db.execute(

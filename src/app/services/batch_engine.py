@@ -5,9 +5,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.storage import storage
-from app.models.asset import Asset, AssetType
+from app.models.asset import Asset, AssetType, BgmTrack
 from app.models.auth import User
 from app.models.production import RenderBatch, RenderJob
+from app.services.media_ffmpeg import concat_assets_to_finished
+from app.services.remix_preflight import SLOTS
+
+
+def _extract_ordered_asset_ids(combo: dict) -> list[int]:
+    """Extract ordered asset IDs from either A-G slot map {'01': id, ...} or explicit 'asset_ids' list."""
+    if isinstance(combo.get("asset_ids"), list) and combo["asset_ids"]:
+        return [int(x) for x in combo["asset_ids"]]
+    slot_ids = [int(combo[s]) for s in SLOTS if s in combo and combo[s] is not None]
+    if slot_ids:
+        return slot_ids
+    return []
 
 
 async def _execute_single_job(
@@ -17,10 +29,10 @@ async def _execute_single_job(
     user: User,
 ) -> None:
     """
-    Execute a single batch render job.
-    In MVP mock/dev mode, honors `simulate_fail_once` flag inside `combination_json` so
-    failed-job lists & one-click bulk retry can be verified end-to-end without waiting on GPU.
-    When live FFmpeg / MuseTalk 3060 / Seedance worker is attached, this dispatches to Celery/GPU worker.
+    Execute a single batch render job with per-job fault isolation (1 failure never aborts the batch):
+    - If `combination_json` references real asset IDs (A-G slot map or `asset_ids`), runs REAL FFmpeg
+      transcode + filter + optional BGM mix + seamless concat and uploads playable MP4 to MinIO.
+    - Otherwise falls back to lightweight mock output for fast pipeline/retry simulation.
     """
     combo = dict(job.combination_json or {})
     if combo.get("simulate_fail_once") and job.retry_count == 0:
@@ -28,9 +40,47 @@ async def _execute_single_job(
         job.error_message = "模拟渲染异常：外部对口型/改景节点超时（可点击一键全部重跑恢复）"
         return
 
-    # Produce finished asset record (referencing generated output object key)
+    ordered_ids = _extract_ordered_asset_ids(combo)
+    if ordered_ids:
+        try:
+            a_res = await db.execute(
+                select(Asset).where(Asset.id.in_(ordered_ids), Asset.team_id == user.team_id)
+            )
+            assets_map = {a.id: a for a in a_res.scalars().all()}
+            ordered_assets = []
+            for aid in ordered_ids:
+                if aid not in assets_map:
+                    raise ValueError(f"候选片段 #{aid} 不存在或无权访问")
+                ordered_assets.append(assets_map[aid])
+
+            bgm_track: BgmTrack | None = None
+            bgm_id = job.bgm_track_id or combo.get("bgm_track_id")
+            if bgm_id is not None:
+                b_res = await db.execute(
+                    select(BgmTrack).where(BgmTrack.id == int(bgm_id), BgmTrack.team_id == user.team_id)
+                )
+                bgm_track = b_res.scalar_one_or_none()
+
+            color_filter = str((batch.postprocess_config or {}).get("color_filter") or "warm_clean")
+            finished = await concat_assets_to_finished(
+                db=db,
+                user=user,
+                source_assets=ordered_assets,
+                title=f"{batch.name} - 成片#{job.id}",
+                bgm_track=bgm_track,
+                color_filter=color_filter,
+            )
+            job.status = "succeeded"
+            job.error_message = None
+            job.output_asset_id = finished.id
+            return
+        except Exception as exc:
+            job.status = "failed"
+            job.error_message = f"真实 FFmpeg 渲染失败：{exc}"
+            return
+
+    # Mock mode (for rapid pipeline testing without source video files)
     out_key = f"team_{user.team_id}/finished/batch_{batch.id}_job_{job.id}_{uuid.uuid4().hex[:8]}.mp4"
-    # Write lightweight placeholder manifest payload in dev mock mode so download URL is genuinely reachable
     manifest_bytes = (
         f"asset-workshop render output\nbatch={batch.id}\njob={job.id}\n"
         f"type={batch.batch_type}\ncombo={combo}\npostprocess={batch.postprocess_config}\n"

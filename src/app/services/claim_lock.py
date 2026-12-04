@@ -114,6 +114,7 @@ async def release_task_claim(
     task_id: int,
     user: User,
     complete: bool = False,
+    output_asset_id: int | None = None,
 ) -> Task:
     task_res = await db.execute(
         select(Task)
@@ -132,6 +133,14 @@ async def release_task_claim(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"仅进行中的任务可释放或提交，当前状态：{task.status}",
         )
+
+    if output_asset_id is not None:
+        out_res = await db.execute(
+            select(Asset).where(Asset.id == output_asset_id, Asset.team_id == user.team_id)
+        )
+        if out_res.scalar_one_or_none() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提交的成片素材不存在")
+        task.output_asset_id = output_asset_id
 
     claims_res = await db.execute(
         select(AssetClaim).where(
