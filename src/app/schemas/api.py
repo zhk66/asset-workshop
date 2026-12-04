@@ -137,4 +137,7 @@ class RemixPreflightRequest(BaseModel):
     slot_pools: dict[str, list[int]]  # {"01": [1,2], ..., "07": [9]}
     requested_count: int = Field(default=5, ge=1, le=200)
     min_hamming_distance: int = Field(default=4, ge=1, le=7)
+    min_total_duration_sec: float = Field(default=100.0, ge=30.0, le=300.0)
+    max_total_duration_sec: float = Field(default=180.0, ge=60.0, le=600.0)
+    enforce_duration_guard: bool = True
     seed: int | None = None

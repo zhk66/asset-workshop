@@ -7,29 +7,42 @@
       </div>
 
       <el-table :data="assets" stripe>
-        <el-table-column prop="id" label="ID" width="70" />
-        <el-table-column prop="title" label="素材标题" min-width="200" />
-        <el-table-column prop="asset_type" label="类型" width="130" />
-        <el-table-column prop="category" label="品类" width="100" />
-        <el-table-column prop="slot_hint" label="建议槽位" width="90" />
-        <el-table-column label="并发锁占用" width="120">
+        <el-table-column prop="id" label="ID" width="65" />
+        <el-table-column prop="title" label="素材标题" min-width="180" />
+        <el-table-column prop="asset_type" label="类型" width="120" />
+        <el-table-column prop="category" label="品类" width="90" />
+        <el-table-column prop="slot_hint" label="槽位" width="70" />
+        <el-table-column label="并发锁占用" width="110">
           <template #default="{ row }">
-            <el-tag :type="row.active_claims >= row.max_concurrent_claims ? 'danger' : 'info'">
+            <el-tag :type="row.active_claims >= row.max_concurrent_claims ? 'danger' : 'info'" size="small">
               {{ row.active_claims }} / {{ row.max_concurrent_claims }} 人
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="usage_count" label="使用次数" width="90" />
-        <el-table-column label="操作" width="220">
+        <el-table-column prop="usage_count" label="使用次" width="75" />
+        <el-table-column label="操作" width="270">
           <template #default="{ row }">
             <el-button link type="primary" @click="previewAsset(row.id)">在线预览</el-button>
-            <el-button link type="success" @click="openTaskModal(row)">派单 / 发开放单</el-button>
+            <el-button link type="warning" @click="runBreakdown(row)">AI 爆款拆解</el-button>
+            <el-button link type="success" @click="openTaskModal(row)">派单 / 开放单</el-button>
           </template>
         </el-table-column>
       </el-table>
     </el-tab-pane>
 
-    <el-tab-pane label="A–G 八套参考框架（灵感库）" name="frameworks">
+    <el-tab-pane label="爆款拆解 & 知识库" name="breakdown">
+      <ViralBreakdownTab ref="breakdownRef" :focus-asset-id="focusAssetId" />
+    </el-tab-pane>
+
+    <el-tab-pane label="Prompt 脚本 & 违禁词风控台" name="scripts">
+      <ScriptRiskStudioTab :frameworks="frameworks" />
+    </el-tab-pane>
+
+    <el-tab-pane label="并发批产 & 失败重跑台" name="batches">
+      <BatchProductionTab />
+    </el-tab-pane>
+
+    <el-tab-pane label="A–G 八套参考框架" name="frameworks">
       <el-table :data="frameworks" stripe>
         <el-table-column prop="category" label="品类" width="100" />
         <el-table-column prop="name" label="框架名称" width="140" />
@@ -43,11 +56,11 @@
       </el-table>
     </el-tab-pane>
 
-    <el-tab-pane label="投放看板 & 拒审报表 (v1.5 预留)" name="ads">
+    <el-tab-pane label="腾讯广告看板 & 拒审报表" name="ads">
       <el-alert
-        title="腾讯广告 Marketing API v3.0 同步器 & Excel/CSV 拒审报表导入入口"
+        title="等待腾讯广告真实报表样本对齐表头"
         type="info"
-        description="数据库表（ad_accounts / asset_ad_bindings / ad_daily_metrics / ad_reject_logs / banned_words）已全部就绪，下一阶段接入自动同步与拒审概率动态看板。"
+        description="PostgreSQL 投放与拒审全套表结构（ad_accounts / asset_ad_bindings / ad_daily_metrics / ad_reject_logs / banned_words）已就绪。收到你的腾讯广告 Excel/CSV 样本后立即接入精准解析器、单条消耗曲线与拒审点动态概率看板。"
         show-icon
         :closable="false"
       />
@@ -56,17 +69,18 @@
 
   <!-- 登记素材弹窗 -->
   <el-dialog v-model="uploadDialog" title="上传素材至 MinIO（直传不经过后端）" width="480px">
-    <el-form :model="newAsset" label-width="90px">
+    <el-form :model="newAsset" label-width="95px">
       <el-form-item label="素材标题"><el-input v-model="newAsset.title" /></el-form-item>
       <el-form-item label="素材类型">
         <el-select v-model="newAsset.asset_type" style="width: 100%">
           <el-option label="外部爆款参考" value="external_viral" />
-          <el-option label="混剪候选片段" value="raw_clip" />
+          <el-option label="混剪候选片段 (15-30s)" value="raw_clip" />
           <el-option label="数字人口播底板" value="avatar_base" />
           <el-option label="成片" value="finished" />
         </el-select>
       </el-form-item>
       <el-form-item label="品类"><el-input v-model="newAsset.category" placeholder="如：大健康 / 快消品" /></el-form-item>
+      <el-form-item label="时长(秒)"><el-input-number v-model="newAsset.duration_sec" :min="5" :max="600" style="width: 100%" /></el-form-item>
       <el-form-item label="建议槽位">
         <el-select v-model="newAsset.slot_hint" clearable style="width: 100%">
           <el-option v-for="s in ['01','02','03','04','05','06','07']" :key="s" :label="`${s} 号位`" :value="s" />
@@ -116,12 +130,17 @@ import { onMounted, reactive, ref } from "vue";
 import { ElMessage } from "element-plus";
 import { apiRequest } from "../api/client";
 import type { UserInfo } from "../stores/auth";
+import ViralBreakdownTab from "../components/ViralBreakdownTab.vue";
+import ScriptRiskStudioTab from "../components/ScriptRiskStudioTab.vue";
+import BatchProductionTab from "../components/BatchProductionTab.vue";
 
 const activeTab = ref("assets");
 const keyword = ref("");
 const assets = ref<any[]>([]);
 const frameworks = ref<any[]>([]);
 const editors = ref<UserInfo[]>([]);
+const focusAssetId = ref<number | null>(null);
+const breakdownRef = ref<InstanceType<typeof ViralBreakdownTab> | null>(null);
 
 const uploadDialog = ref(false);
 const uploading = ref(false);
@@ -131,6 +150,7 @@ const newAsset = reactive({
   asset_type: "external_viral",
   category: "大健康",
   slot_hint: "01",
+  duration_sec: 126,
 });
 
 const taskDialog = ref(false);
@@ -219,6 +239,18 @@ async function previewAsset(assetId: number) {
   const res = await apiRequest<{ preview_url: string }>(`/assets/${assetId}/preview-url`);
   previewUrl.value = res.preview_url;
   previewDialog.value = true;
+}
+
+async function runBreakdown(asset: any) {
+  try {
+    const res = await apiRequest<any>(`/analyses/${asset.id}/run`, { method: "POST" });
+    ElMessage.success(res.reused_from_cache ? "命中知识库缓存（0 算力复用）" : "爆款 7 段拆解完成并已入库");
+    focusAssetId.value = asset.id;
+    activeTab.value = "breakdown";
+    await breakdownRef.value?.reload();
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "拆解失败");
+  }
 }
 
 function openTaskModal(asset: any) {

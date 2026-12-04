@@ -2,7 +2,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import hash_password
-from app.models.asset import BannedWord, Framework
+from app.models.asset import BannedWord, BgmTrack, Framework
 from app.models.auth import Team, User, UserRole
 
 BUILTIN_FRAMEWORKS = [
@@ -64,6 +64,14 @@ DEFAULT_BANNED_WORDS = [
     ("100%见效", "虚假承诺", "high", "改用“多数反馈体验良好”"),
     ("国家级", "极限词", "medium", "删除违禁极限词"),
     ("秒杀全网", "绝对化用语", "medium", "改用“高性价比之选”"),
+]
+
+DEFAULT_BGM_TRACKS = [
+    ("轻快科普钢琴底乐", "痛点养护", "温和信任", 180.0),
+    ("悬念节拍开场鼓点", "效果反差", "紧凑抓人", 150.0),
+    ("温暖生活吉他伴奏", "场景代入", "轻松治愈", 165.0),
+    ("高节奏促单电子律动", "福利驱动", "紧迫转化", 140.0),
+    ("专家访谈低频氛围音", "避坑科普", "专业克制", 180.0),
 ]
 
 
@@ -129,6 +137,23 @@ async def seed_initial_data(db: AsyncSession) -> None:
                     severity=severity,
                     source="manual",
                     suggestion=suggestion,
+                )
+            )
+
+    for title, video_type, mood, dur in DEFAULT_BGM_TRACKS:
+        m_res = await db.execute(
+            select(BgmTrack).where(BgmTrack.team_id == team.id, BgmTrack.title == title)
+        )
+        if m_res.scalar_one_or_none() is None:
+            db.add(
+                BgmTrack(
+                    team_id=team.id,
+                    title=title,
+                    object_key=f"team_{team.id}/bgm/demo_{title}.mp3",
+                    video_type=video_type,
+                    mood=mood,
+                    duration_sec=dur,
+                    rights_verified=True,
                 )
             )
 

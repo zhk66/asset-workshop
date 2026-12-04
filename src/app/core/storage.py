@@ -62,5 +62,18 @@ class ObjectStorage:
             ExpiresIn=expires_in,
         )
 
+    def put_bytes(
+        self,
+        object_key: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> None:
+        self._internal.put_object(
+            Bucket=self.bucket,
+            Key=object_key,
+            Body=data,
+            ContentType=content_type,
+        )
+
 
 storage = ObjectStorage()
