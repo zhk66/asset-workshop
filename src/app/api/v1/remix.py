@@ -47,6 +47,7 @@ async def remix_preflight(
                     content_fingerprint=fp,
                     rights_verified=asset.rights_verified,
                     duration_sec=asset.duration_sec,
+                    product_name=asset.product_name,
                 )
             )
         slot_candidates[slot] = candidates
@@ -59,4 +60,6 @@ async def remix_preflight(
         min_total_duration_sec=payload.min_total_duration_sec,
         max_total_duration_sec=payload.max_total_duration_sec,
         enforce_duration_guard=payload.enforce_duration_guard,
+        enforce_same_product=payload.enforce_same_product,
+        min_active_slots=payload.min_active_slots,
     )

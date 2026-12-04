@@ -1,6 +1,6 @@
 from datetime import date, datetime, timezone
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,6 +10,7 @@ from app.core.security import require_roles
 from app.models.ad import AdDailyMetric, AdRejectLog
 from app.models.auth import Team, User, UserRole
 from app.services.tencent_ads import (
+    build_and_archive_daily_report,
     import_tencent_metrics_csv,
     parse_tencent_reject_xlsx,
     poll_tencent_v3_review_results,
@@ -89,6 +90,17 @@ async def tencent_ads_realtime_webhook(
     if isinstance(reasons, str):
         reasons = [reasons]
 
+    # Parse Tencent API v3.0 `reject_info_location[].time_second` or explicit `violation_time_ranges`
+    time_ranges = payload.get("violation_time_ranges")
+    if not time_ranges and isinstance(payload.get("reject_info_location"), list):
+        secs = [
+            f"{float(loc['time_second']):.1f}s"
+            for loc in payload["reject_info_location"]
+            if isinstance(loc, dict) and loc.get("time_second") is not None
+        ]
+        time_ranges = "; ".join(secs) if secs else None
+    violation_speech = payload.get("violation_speech")
+
     records = [
         {
             "account_uid": str(payload.get("account_id") or payload.get("uid") or ""),
@@ -100,6 +112,8 @@ async def tencent_ads_realtime_webhook(
             "reviewed_at": now,
             "report_date": now.date(),
             "reject_reason": str(r),
+            "violation_time_ranges": str(time_ranges) if time_ranges else None,
+            "violation_speech": str(violation_speech) if violation_speech else None,
             "has_appeal": False,
         }
         for r in reasons
@@ -203,6 +217,8 @@ async def list_realtime_rejections(
                 "report_date": r.report_date,
                 "reject_reason": r.reject_reason,
                 "trigger_point": r.trigger_point,
+                "violation_time_ranges": r.violation_time_ranges,
+                "violation_speech": r.violation_speech,
                 "has_appeal": r.has_appeal,
                 "reject_count": r.reject_count,
                 "source": r.source,
@@ -210,6 +226,32 @@ async def list_realtime_rejections(
             for r in rows
         ],
     }
+
+
+@router.get("/daily-export")
+async def export_daily_structured_report(
+    target_date: date | None = None,
+    download: bool = False,
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Archive all data for `target_date` (defaults to yesterday) into MinIO/NAS under `daily_archive/{date}/`
+    and export structured CSV report with actionable rejection & spend optimization advice.
+    """
+    result = await build_and_archive_daily_report(
+        db=db,
+        team_id=current_user.team_id,
+        target_date=target_date,
+    )
+    if download:
+        filename = f"daily_report_{result['date']}.csv"
+        return Response(
+            content=result["csv_bytes"],
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    return {k: v for k, v in result.items() if k != "csv_bytes"}
 
 
 @router.get("/metrics/summary")

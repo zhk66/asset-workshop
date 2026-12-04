@@ -3,15 +3,19 @@
     <el-tab-pane label="素材库 & 在线预览" name="assets">
       <div class="toolbar">
         <el-input v-model="keyword" placeholder="搜索素材标题" style="width: 240px" clearable @change="loadAssets" />
-        <el-button type="primary" @click="uploadDialog = true">登记 / 上传素材</el-button>
+        <div style="display: flex; gap: 8px">
+          <el-button type="warning" @click="openDirectTaskModal">发布复刻任务 (上传目标视频)</el-button>
+          <el-button type="primary" @click="uploadDialog = true">登记 / 上传素材</el-button>
+        </div>
       </div>
 
       <el-table :data="assets" stripe>
         <el-table-column prop="id" label="ID" width="65" />
-        <el-table-column prop="title" label="素材标题" min-width="180" />
-        <el-table-column prop="asset_type" label="类型" width="120" />
-        <el-table-column prop="category" label="品类" width="90" />
-        <el-table-column prop="slot_hint" label="槽位" width="70" />
+        <el-table-column prop="title" label="素材标题" min-width="170" />
+        <el-table-column prop="product_name" label="所属产品" width="115" show-overflow-tooltip />
+        <el-table-column prop="asset_type" label="类型" width="115" />
+        <el-table-column prop="category" label="品类" width="85" />
+        <el-table-column prop="slot_hint" label="槽位" width="65" />
         <el-table-column label="并发锁占用" width="110">
           <template #default="{ row }">
             <el-tag :type="row.active_claims >= row.max_concurrent_claims ? 'danger' : 'info'" size="small">
@@ -106,6 +110,7 @@
   <el-dialog v-model="uploadDialog" title="上传素材至 MinIO（直传不经过后端）" width="480px">
     <el-form :model="newAsset" label-width="95px">
       <el-form-item label="素材标题"><el-input v-model="newAsset.title" /></el-form-item>
+      <el-form-item label="所属产品"><el-input v-model="newAsset.product_name" placeholder="同产品混剪校验必填，如：草本热敷贴" /></el-form-item>
       <el-form-item label="素材类型">
         <el-select v-model="newAsset.asset_type" style="width: 100%">
           <el-option label="外部爆款参考" value="external_viral" />
@@ -131,10 +136,35 @@
     </template>
   </el-dialog>
 
-  <!-- 派单弹窗 -->
-  <el-dialog v-model="taskDialog" title="发布剪辑任务" width="460px">
-    <el-form :model="newTask" label-width="90px">
+  <!-- 派单弹窗（支持运营 & 主管，1-5★星级 + 上传目标视频 + 混剪/生成模板自动出词） -->
+  <el-dialog v-model="taskDialog" title="发布复刻任务（系统按模板自动出提示词）" width="540px">
+    <el-form :model="newTask" label-width="105px" size="small">
       <el-form-item label="任务标题"><el-input v-model="newTask.title" /></el-form-item>
+      <el-form-item label="紧急星级(1-5★)">
+        <el-rate v-model="newTask.priority_stars" show-text :texts="['1星 普通', '2星 常规', '3星 优先', '4星 紧急', '5星 特急置顶']" />
+      </el-form-item>
+      <el-form-item label="所属产品"><el-input v-model="newTask.product_name" placeholder="如：草本膝盖热敷贴" /></el-form-item>
+      <el-form-item v-if="newTask.asset_id === 0" label="上传目标视频">
+        <input type="file" accept="video/*" @change="onTaskVideoSelect" />
+        <div style="font-size: 12px; color: #6b7280">或从下方选择已有素材：</div>
+        <el-select v-model="newTask.asset_id" filterable style="width: 100%; margin-top: 4px" placeholder="选择已有目标视频">
+          <el-option v-for="a in assets" :key="a.id" :label="`#${a.id} ${a.title}`" :value="a.id" />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="制作模式">
+        <el-radio-group v-model="newTask.production_mode" @change="loadTaskTemplates">
+          <el-radio-button value="remix">混剪模板</el-radio-button>
+          <el-radio-button value="generate">AI 生成模板</el-radio-button>
+        </el-radio-group>
+      </el-form-item>
+      <el-form-item label="提示词模板">
+        <el-select v-model="newTask.prompt_template_code" style="width: 100%">
+          <el-option v-for="t in taskTemplates" :key="t.code" :label="t.name" :value="t.code" />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="自动出词数量">
+        <el-input-number v-model="newTask.prompt_count" :min="1" :max="20" />
+      </el-form-item>
       <el-form-item label="派发模式">
         <el-radio-group v-model="newTask.task_mode">
           <el-radio value="open">开放任务池（剪辑抢单）</el-radio>
@@ -146,11 +176,11 @@
           <el-option v-for="e in editors" :key="e.id" :label="e.display_name" :value="e.id" />
         </el-select>
       </el-form-item>
-      <el-form-item label="制作要求"><el-input v-model="newTask.description" type="textarea" rows="3" /></el-form-item>
+      <el-form-item label="制作要求"><el-input v-model="newTask.description" type="textarea" rows="2" /></el-form-item>
     </el-form>
     <template #footer>
       <el-button @click="taskDialog = false">取消</el-button>
-      <el-button type="primary" @click="submitTask">确认发布</el-button>
+      <el-button type="primary" :loading="uploading" @click="submitTask">确认发布并自动生成提示词</el-button>
     </template>
   </el-dialog>
 
@@ -183,6 +213,7 @@ const uploading = ref(false);
 const selectedFile = ref<File | null>(null);
 const newAsset = reactive({
   title: "",
+  product_name: "草本热敷贴",
   asset_type: "external_viral",
   category: "大健康",
   slot_hint: "01",
@@ -190,13 +221,44 @@ const newAsset = reactive({
 });
 
 const taskDialog = ref(false);
+const taskVideoFile = ref<File | null>(null);
+const taskTemplates = ref<any[]>([]);
 const newTask = reactive({
   title: "",
   asset_id: 0,
+  product_name: "草本热敷贴",
+  priority_stars: 4,
+  production_mode: "remix" as "remix" | "generate",
+  prompt_template_code: "",
+  prompt_count: 6,
   task_mode: "open",
   assigned_to: null as number | null,
   description: "",
 });
+
+async function loadTaskTemplates() {
+  taskTemplates.value = await apiRequest<any[]>(`/prompts/templates?production_mode=${newTask.production_mode}`);
+  if (taskTemplates.value.length) {
+    newTask.prompt_template_code = taskTemplates.value[0].code;
+  }
+}
+
+function onTaskVideoSelect(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0] || null;
+  taskVideoFile.value = f;
+  if (f && !newTask.title) {
+    newTask.title = `复刻任务 - ${f.name.replace(/\.[^/.]+$/, "")}`;
+  }
+}
+
+async function openDirectTaskModal() {
+  newTask.asset_id = 0;
+  newTask.title = "";
+  newTask.description = "";
+  taskVideoFile.value = null;
+  await loadTaskTemplates();
+  taskDialog.value = true;
+}
 
 const previewDialog = ref(false);
 const previewUrl = ref("");
@@ -336,23 +398,63 @@ async function runBreakdown(asset: any) {
   }
 }
 
-function openTaskModal(asset: any) {
+async function openTaskModal(asset: any) {
   newTask.asset_id = asset.id;
   newTask.title = `复刻制作 - ${asset.title}`;
+  newTask.product_name = asset.product_name || "草本热敷贴";
   newTask.description = "";
+  taskVideoFile.value = null;
+  await loadTaskTemplates();
   taskDialog.value = true;
 }
 
 async function submitTask() {
+  uploading.value = true;
   try {
-    await apiRequest("/tasks", {
+    let targetAssetId = newTask.asset_id;
+    if (!targetAssetId && taskVideoFile.value) {
+      const f = taskVideoFile.value;
+      const presign = await apiRequest<{ object_key: string; upload_url: string }>("/assets/upload-url", {
+        method: "POST",
+        body: JSON.stringify({
+          filename: f.name,
+          asset_type: "external_viral",
+          content_type: f.type || "video/mp4",
+        }),
+      });
+      const putRes = await fetch(presign.upload_url, {
+        method: "PUT",
+        headers: { "Content-Type": f.type || "video/mp4" },
+        body: f,
+      });
+      if (!putRes.ok) throw { detail: `目标视频上传失败 (HTTP ${putRes.status})` };
+      const created = await apiRequest<{ id: number }>("/assets", {
+        method: "POST",
+        body: JSON.stringify({
+          title: f.name.replace(/\.[^/.]+$/, ""),
+          asset_type: "external_viral",
+          product_name: newTask.product_name,
+          object_key: presign.object_key,
+          file_size_bytes: f.size,
+        }),
+      });
+      targetAssetId = created.id;
+      await loadAssets();
+    }
+    if (!targetAssetId) {
+      ElMessage.warning("请先上传或选择一个复刻目标视频");
+      return;
+    }
+    const res = await apiRequest<any>("/tasks", {
       method: "POST",
-      body: JSON.stringify(newTask),
+      body: JSON.stringify({ ...newTask, asset_id: targetAssetId }),
     });
-    ElMessage.success("任务已发布");
+    ElMessage.success(`已发布 ${res.priority_stars}★ 复刻任务，系统自动生成 ${res.generated_prompts?.length || 0} 条提示词`);
     taskDialog.value = false;
   } catch (err: any) {
     ElMessage.error(err?.detail || "发布失败");
+  } finally {
+    uploading.value = false;
   }
 }
 

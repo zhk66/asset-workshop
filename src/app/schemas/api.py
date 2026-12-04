@@ -55,6 +55,7 @@ class AssetCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     asset_type: Literal["external_viral", "raw_clip", "avatar_base", "finished"] = "raw_clip"
     category: str | None = None
+    product_name: str | None = None
     slot_hint: str | None = None
     object_key: str
     file_md5: str | None = None
@@ -71,6 +72,7 @@ class AssetOut(BaseModel):
     title: str
     asset_type: str
     category: str | None
+    product_name: str | None = None
     slot_hint: str | None
     object_key: str
     file_md5: str | None
@@ -112,6 +114,11 @@ class TaskCreateRequest(BaseModel):
     asset_id: int
     task_mode: Literal["assigned", "open"] = "open"
     assigned_to: int | None = None
+    priority_stars: int = Field(default=3, ge=1, le=5)
+    production_mode: Literal["remix", "generate"] = "remix"
+    prompt_template_code: str | None = None
+    prompt_count: int = Field(default=6, ge=1, le=20)
+    product_name: str | None = None
 
 
 class TaskSubmitOutputRequest(BaseModel):
@@ -125,9 +132,14 @@ class TaskOut(BaseModel):
     description: str | None
     asset_id: int
     asset_title: str | None = None
+    asset_product_name: str | None = None
     output_asset_id: int | None = None
     output_asset_title: str | None = None
     task_mode: str
+    priority_stars: int = 3
+    production_mode: str = "remix"
+    prompt_template_code: str | None = None
+    generated_prompts: list = Field(default_factory=list)
     status: str
     created_by: int
     assigned_to: int | None
@@ -140,10 +152,12 @@ class TaskOut(BaseModel):
 
 
 class RemixPreflightRequest(BaseModel):
-    slot_pools: dict[str, list[int]]  # {"01": [1,2], ..., "07": [9]}
+    slot_pools: dict[str, list[int]]  # 3..7 active slots e.g. {"01": [1,2], "02": [3], "03": [4]}
     requested_count: int = Field(default=5, ge=1, le=200)
-    min_hamming_distance: int = Field(default=4, ge=1, le=7)
+    min_hamming_distance: int = Field(default=3, ge=1, le=7)
     min_total_duration_sec: float = Field(default=100.0, ge=30.0, le=300.0)
     max_total_duration_sec: float = Field(default=180.0, ge=60.0, le=600.0)
     enforce_duration_guard: bool = True
+    enforce_same_product: bool = True
+    min_active_slots: int = Field(default=3, ge=2, le=7)
     seed: int | None = None

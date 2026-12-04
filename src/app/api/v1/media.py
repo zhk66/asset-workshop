@@ -1,6 +1,6 @@
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +14,7 @@ from app.services.media_ffmpeg import (
     clip_segment_from_asset,
     concat_assets_to_finished,
     extract_bgm_from_asset,
+    repair_rejected_video_and_save,
 )
 
 router = APIRouter(prefix="/media", tags=["media-ffmpeg"])
@@ -137,6 +138,14 @@ async def api_concat_videos(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"片段素材 #{aid} 不存在")
         ordered_assets.append(assets_map[aid])
 
+    # Hard check: all clips concatenated into one video MUST belong to the exact same product
+    products = {a.product_name.strip() for a in ordered_assets if a.product_name and a.product_name.strip()}
+    if len(products) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"同产品硬校验拦截：禁止将不同产品的片段混拼到同一视频（检测到产品：{' / '.join(sorted(products))}）",
+        )
+
     if payload.enforce_100_180_guard:
         known_durs = [a.duration_sec for a in ordered_assets]
         if all(d is not None for d in known_durs):
@@ -178,4 +187,56 @@ async def api_concat_videos(
         "file_md5": finished.file_md5,
         "file_size_bytes": finished.file_size_bytes,
         "preview_url": storage.generate_preview_url(finished.object_key),
+    }
+
+
+@router.post("/repair-rejected-video", status_code=status.HTTP_201_CREATED)
+async def api_repair_rejected_video(
+    file: UploadFile = File(...),
+    title: str = Form(default=""),
+    product_name: str = Form(default=""),
+    violation_ranges: str = Form(default=""),
+    color_filter: Literal["none", "warm_clean", "cool_sharp", "vivid_ad"] = Form(default="warm_clean"),
+    subtle_dedup_crop: bool = Form(default=True),
+    normalize_audio: bool = Form(default=True),
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """
+    Operator one-click repair for rejected videos:
+    - Excises exact violation seconds if provided (e.g. '00:00-00:03; 00:30-00:32').
+    - Re-encodes to Tencent-compliant H.264/yuv420p/30fps/AAC44.1kHz + faststart + A/V sync + loudnorm + new MD5.
+    - Enforces mandatory ffprobe health check before uploading to MinIO so uploaded video is guaranteed healthy.
+    """
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="上传文件为空")
+
+    final_title = title.strip() or f"{(file.filename or 'rejected').rsplit('.', 1)[0]}-已修复正常版"
+    try:
+        asset, report = await repair_rejected_video_and_save(
+            db=db,
+            user=current_user,
+            raw_bytes=raw,
+            title=final_title,
+            product_name=product_name.strip() or None,
+            violation_ranges_str=violation_ranges.strip() or None,
+            color_filter=color_filter,
+            subtle_dedup_crop=subtle_dedup_crop,
+            normalize_audio=normalize_audio,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return {
+        "asset": {
+            "id": asset.id,
+            "title": asset.title,
+            "product_name": asset.product_name,
+            "duration_sec": asset.duration_sec,
+            "file_md5": asset.file_md5,
+            "file_size_bytes": asset.file_size_bytes,
+            "preview_url": storage.generate_preview_url(asset.object_key),
+        },
+        "repair_report": report,
     }

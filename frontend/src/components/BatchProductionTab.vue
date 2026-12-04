@@ -28,13 +28,14 @@
           </el-col>
         </el-row>
 
-        <!-- A-G 七槽位自由配料区 -->
+        <!-- A-G 3~7 段自由配料区 -->
         <div v-if="batchForm.batch_type === 'slot_remix'" class="slot-box">
           <div class="slot-head">
-            <span><strong>A–G（01–07）自由配料池</strong>（以引用代替物理复制，单条成片自动防重复）</span>
-            <div style="display: flex; gap: 10px; align-items: center">
+            <span><strong>3–7 段自由配料池</strong>（可只配 3 段或 4 段，强制同产品一致、单条成片防重复）</span>
+            <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
               <span>汉明距离 ≥</span>
               <el-input-number v-model="batchForm.min_hamming" :min="1" :max="7" size="small" style="width: 90px" />
+              <el-switch v-model="batchForm.enforce_same_product" active-text="同产品硬校验" />
               <el-switch v-model="batchForm.enforce_duration_guard" active-text="100s–180s守卫" />
               <el-button size="small" type="warning" plain @click="runPreflight">剪前预检</el-button>
             </div>
@@ -48,13 +49,13 @@
                 multiple
                 collapse-tags
                 filterable
-                placeholder="选候选片段"
+                placeholder="可选（至少配满3个位置）"
                 style="width: 100%"
               >
                 <el-option
                   v-for="a in clipAssets"
                   :key="a.id"
-                  :label="`#${a.id} ${a.title} (${a.duration_sec ?? '?'}s)`"
+                  :label="`#${a.id} [${a.product_name || '未标品'}] ${a.title} (${a.duration_sec ?? '?'}s)`"
                   :value="a.id"
                 />
               </el-select>
@@ -237,7 +238,8 @@ const batchForm = reactive({
   name: "A-G 真实混剪并发批次",
   batch_type: "slot_remix",
   count: 3,
-  min_hamming: 4,
+  min_hamming: 3,
+  enforce_same_product: true,
   enforce_duration_guard: true,
   color_filter: "warm_clean",
   bgm_track_id: null as number | null,
@@ -273,6 +275,8 @@ async function runPreflight() {
         requested_count: batchForm.count,
         min_hamming_distance: batchForm.min_hamming,
         enforce_duration_guard: batchForm.enforce_duration_guard,
+        enforce_same_product: batchForm.enforce_same_product,
+        min_active_slots: 3,
       }),
     });
   } catch (err: any) {

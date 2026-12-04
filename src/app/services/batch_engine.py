@@ -53,6 +53,10 @@ async def _execute_single_job(
                     raise ValueError(f"候选片段 #{aid} 不存在或无权访问")
                 ordered_assets.append(assets_map[aid])
 
+            products = {a.product_name.strip() for a in ordered_assets if a.product_name and a.product_name.strip()}
+            if len(products) > 1:
+                raise ValueError(f"同产品硬校验失败：禁止混拼不同产品片段（{' / '.join(sorted(products))}）")
+
             bgm_track: BgmTrack | None = None
             bgm_id = job.bgm_track_id or combo.get("bgm_track_id")
             if bgm_id is not None:

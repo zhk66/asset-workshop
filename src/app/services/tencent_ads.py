@@ -1,5 +1,5 @@
 import csv
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import hmac
@@ -15,8 +15,10 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.storage import storage
 from app.models.ad import AdDailyMetric, AdRejectLog
 from app.models.asset import BannedWord
+from app.services.compliance_guardrails import sync_deduplicated_guardrails_file
 
 
 def _clean_id(val: str | None) -> str:
@@ -178,7 +180,9 @@ async def sync_rejection_records_and_update_probs(
 ) -> dict:
     """Insert streamlined rejection rows and recalculate dynamic rejection probability per trigger point."""
     inserted = 0
+    incoming_rules: list[dict] = []
     for rec in records:
+        tp = rec.get("trigger_point") or _normalize_trigger_point(rec["reject_reason"])
         db.add(
             AdRejectLog(
                 team_id=team_id,
@@ -191,11 +195,22 @@ async def sync_rejection_records_and_update_probs(
                 reviewed_at=rec.get("reviewed_at"),
                 report_date=rec["report_date"],
                 reject_reason=rec["reject_reason"],
-                trigger_point=rec.get("trigger_point") or _normalize_trigger_point(rec["reject_reason"]),
+                trigger_point=tp,
+                violation_time_ranges=rec.get("violation_time_ranges"),
+                violation_speech=rec.get("violation_speech"),
                 has_appeal=bool(rec.get("has_appeal", False)),
                 reject_count=int(rec.get("reject_count", 1)),
                 source=source,
             )
+        )
+        incoming_rules.append(
+            {
+                "rule_key": tp,
+                "violation_time_ranges": rec.get("violation_time_ranges") or "",
+                "case_analysis": rec.get("violation_speech") or rec["reject_reason"],
+                "hit_count": int(rec.get("reject_count", 1)),
+                "source": source,
+            }
         )
         inserted += 1
 
@@ -246,10 +261,17 @@ async def sync_rejection_records_and_update_probs(
         updated_triggers += 1
 
     await db.commit()
+    guardrail_sync = await sync_deduplicated_guardrails_file(
+        db=db,
+        team_id=team_id,
+        new_rules=incoming_rules,
+    )
     return {
         "inserted_records": inserted,
         "total_team_rejects": total_rejects,
         "updated_trigger_points": updated_triggers,
+        "guardrail_unique_rules": guardrail_sync["total_unique_rules"],
+        "guardrail_md_url": guardrail_sync["md_url"],
     }
 
 
@@ -395,3 +417,209 @@ async def poll_tencent_v3_review_results(
         resp.raise_for_status()
         data = resp.json()
         return {"configured": True, "raw": data, "items": data.get("data", {}).get("list", [])}
+
+
+def _advice_for_rejection(reason: str) -> str:
+    if any(k in reason for k in ("疗效", "治愈", "绝对化", "承诺", "夸大")):
+        return "删除疗效/治愈/时效承诺词及长病程渲染，改用客观温和日常体验描述"
+    if any(k in reason for k in ("虚构", "新闻", "事件", "人物")):
+        return "删除虚构地名/人物剧情与新闻播报口吻，改为真实生活场景分享"
+    if any(k in reason for k in ("擦边", "低俗", "隐私", "遮挡")):
+        return "使用「拒审视频一键修复」裁除违规秒数区间，替换为干净实拍或产品特写镜头"
+    if any(k in reason for k in ("警示语", "审查表", "资质")):
+        return "核对广审表范围并叠加清晰可读的风险警示条，确保落地页与外层素材一致"
+    if any(k in reason for k in ("处理异常", "音画不同步", "声音异常", "马赛克")):
+        return "直接走「拒审视频一键修复」重编为 H.264/30fps/AAC44.1kHz 并标准化音频响度"
+    return "按违规秒数定位原片，删除或替换高风险口播/画面后重新提审"
+
+
+def _advice_for_metric(cost: float, roi: float, ctr: float, cvr: float) -> str:
+    if cost >= 500 and roi < 1.0:
+        return "高消耗低ROI：优先排查人群/落地页承接，替换中后段演示与促单片段"
+    if cost >= 300 and roi >= 1.5:
+        return "核心正样本爆款：建议保留01号位钩子，用「固钩换身」裂变 5–10 条不同画面放量"
+    if cost < 300 and roi >= 1.5:
+        return "高ROI潜力样本：可适当放预算观察，或复刻同框架测试新开场"
+    if ctr < 1.5 and cvr >= 2.0:
+        return "低CTR高CVR：后端转化好，重点优化前 3 秒钩子画面与开头提问话术"
+    if ctr >= 3.0 and cvr < 1.0:
+        return "高CTR低CVR：点击好但承接弱，检查中后段卖点说服力与价格锚点"
+    return "持续观察，按周期结合样本量迭代"
+
+
+async def build_and_archive_daily_report(
+    db: AsyncSession,
+    team_id: int,
+    target_date: date | None = None,
+) -> dict:
+    """
+    Archive a full day's data (defaults to yesterday) into MinIO/NAS under:
+      `team_{team_id}/daily_archive/{YYYY-MM-DD}/`
+    and generate a structured UTF-8-BOM CSV report with actionable rejection & spend advice.
+    """
+    day = target_date or (date.today() - timedelta(days=1))
+    day_str = day.isoformat()
+    prefix = f"team_{team_id}/daily_archive/{day_str}"
+
+    # 1. Fetch day's rejections
+    rej_res = await db.execute(
+        select(AdRejectLog)
+        .where(AdRejectLog.team_id == team_id, AdRejectLog.report_date == day)
+        .order_by(AdRejectLog.reviewed_at.desc().nullslast(), AdRejectLog.id.desc())
+    )
+    rej_rows = list(rej_res.scalars().all())
+
+    # 2. Fetch day's core metrics
+    met_res = await db.execute(
+        select(AdDailyMetric)
+        .where(AdDailyMetric.team_id == team_id, AdDailyMetric.stat_date == day)
+        .order_by(AdDailyMetric.cost.desc())
+    )
+    met_rows = list(met_res.scalars().all())
+
+    total_cost = round(sum(float(m.cost or 0) for m in met_rows), 2)
+    total_revenue = round(sum(float(m.revenue or 0) for m in met_rows), 2)
+    total_conv = sum(int(m.conversions or 0) for m in met_rows)
+    overall_roi = round(total_revenue / total_cost, 4) if total_cost > 0 else 0.0
+    total_rejects = sum(int(r.reject_count or 1) for r in rej_rows)
+
+    # Group rejections by trigger_point for structured advice summary
+    rej_by_tp: dict[str, dict] = {}
+    for r in rej_rows:
+        tp = r.trigger_point or _normalize_trigger_point(r.reject_reason)
+        if tp not in rej_by_tp:
+            rej_by_tp[tp] = {
+                "trigger_point": tp,
+                "reason": r.reject_reason,
+                "count": 0,
+                "uids": set(),
+                "dcids": set(),
+                "seconds": set(),
+                "speeches": [],
+            }
+        b = rej_by_tp[tp]
+        b["count"] += int(r.reject_count or 1)
+        if r.account_uid:
+            b["uids"].add(r.account_uid)
+        if r.creative_id:
+            b["dcids"].add(r.creative_id)
+        if r.violation_time_ranges:
+            b["seconds"].add(r.violation_time_ranges)
+        if r.violation_speech and len(b["speeches"]) < 2:
+            b["speeches"].append(r.violation_speech)
+
+    top_rej_list = sorted(rej_by_tp.values(), key=lambda x: -x["count"])
+
+    # Build structured master CSV (UTF-8-BOM so Excel opens Chinese cleanly on Windows!)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["=== 一、每日大盘概览 ===", day_str])
+    writer.writerow(["统计日期", "总消耗(元)", "总成交额(元)", "总转化数", "综合ROI", "总拒审次数", "涉及拒审规则数"])
+    writer.writerow([day_str, total_cost, total_revenue, total_conv, overall_roi, total_rejects, len(top_rej_list)])
+    writer.writerow([])
+
+    writer.writerow(["=== 二、拒审结构化复盘与修改建议 ==="])
+    writer.writerow(["规则要点", "拒审次数", "占比", "违规秒数", "违规口播示例", "定位UID(抽样)", "定位DCID(抽样)", "可执行修改建议"])
+    denom = total_rejects or 1
+    structured_advice: list[dict] = []
+    for item in top_rej_list:
+        prob = round(item["count"] / denom, 4)
+        advice = _advice_for_rejection(item["reason"])
+        sec_str = "; ".join(sorted(item["seconds"])[:3])
+        speech_str = " | ".join(item["speeches"])
+        uid_str = ", ".join(sorted(item["uids"])[:3])
+        dcid_str = ", ".join(sorted(item["dcids"])[:3])
+        writer.writerow([
+            item["trigger_point"],
+            item["count"],
+            f"{prob * 100:.1f}%",
+            sec_str or "-",
+            speech_str or "-",
+            uid_str or "-",
+            dcid_str or "-",
+            advice,
+        ])
+        structured_advice.append(
+            {
+                "rule": item["trigger_point"],
+                "count": item["count"],
+                "probability": prob,
+                "violation_seconds": sec_str,
+                "advice": advice,
+            }
+        )
+    writer.writerow([])
+
+    writer.writerow(["=== 三、当日核心投放表现与优化建议（Top 100） ==="])
+    writer.writerow(["账户UID", "创意ID", "组件ID", "组件名称", "消耗(元)", "转化数", "ROI", "CTR%", "CVR%", "优化动作建议"])
+    for m in met_rows[:100]:
+        advice = _advice_for_metric(float(m.cost or 0), float(m.roi or 0), float(m.ctr or 0), float(m.cvr or 0))
+        writer.writerow([
+            m.account_uid,
+            m.creative_id,
+            m.component_id,
+            m.component_name or "",
+            float(m.cost or 0),
+            m.conversions,
+            m.roi,
+            m.ctr,
+            m.cvr,
+            advice,
+        ])
+
+    master_csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+    # Build raw daily rejections CSV & metrics CSV for strict per-day NAS archive
+    rej_buf = io.StringIO()
+    rw = csv.writer(rej_buf)
+    rw.writerow(["最后审核时间", "UID", "客户名称", "AID", "DCID", "组件ID", "元素类型", "违规秒数", "违规口播", "拒绝原因", "申诉"])
+    for r in rej_rows:
+        rw.writerow([
+            r.reviewed_at.isoformat() if r.reviewed_at else day_str,
+            r.account_uid,
+            r.account_name or "",
+            r.ad_id or "",
+            r.creative_id,
+            r.component_id or "",
+            r.element_type or "",
+            r.violation_time_ranges or "",
+            r.violation_speech or "",
+            r.reject_reason,
+            "是" if r.has_appeal else "否",
+        ])
+
+    met_buf = io.StringIO()
+    mw = csv.writer(met_buf)
+    mw.writerow(["日期", "账户UID", "创意ID", "组件ID", "组件名称", "花费", "下单ROI", "目标转化量", "点击率", "目标转化率"])
+    for m in met_rows:
+        mw.writerow([day_str, m.account_uid, m.creative_id, m.component_id, m.component_name or "", float(m.cost or 0), m.roi, m.conversions, m.ctr, m.cvr])
+
+    guardrails = await sync_deduplicated_guardrails_file(db, team_id)
+
+    report_key = f"{prefix}/daily_report_{day_str}.csv"
+    rej_key = f"{prefix}/rejections.csv"
+    met_key = f"{prefix}/metrics.csv"
+    gr_key = f"{prefix}/compliance_guardrails.md"
+
+    storage.put_bytes(report_key, master_csv_bytes, "text/csv; charset=utf-8")
+    storage.put_bytes(rej_key, ("\ufeff" + rej_buf.getvalue()).encode("utf-8"), "text/csv; charset=utf-8")
+    storage.put_bytes(met_key, ("\ufeff" + met_buf.getvalue()).encode("utf-8"), "text/csv; charset=utf-8")
+    storage.put_bytes(gr_key, guardrails["markdown"].encode("utf-8"), "text/markdown; charset=utf-8")
+
+    return {
+        "date": day_str,
+        "archive_prefix": prefix,
+        "report_key": report_key,
+        "download_url": storage.generate_preview_url(report_key, expires_in=3600),
+        "summary": {
+            "total_cost": total_cost,
+            "total_revenue": total_revenue,
+            "total_conversions": total_conv,
+            "overall_roi": overall_roi,
+            "total_rejects": total_rejects,
+            "metric_rows": len(met_rows),
+            "rejection_rows": len(rej_rows),
+        },
+        "top_advice": structured_advice[:10],
+        "csv_bytes": master_csv_bytes,
+    }

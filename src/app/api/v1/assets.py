@@ -50,6 +50,7 @@ async def create_asset(
         title=payload.title,
         asset_type=payload.asset_type,
         category=payload.category,
+        product_name=payload.product_name,
         slot_hint=payload.slot_hint,
         object_key=payload.object_key,
         file_md5=payload.file_md5,
@@ -72,6 +73,7 @@ async def create_asset(
 async def list_assets(
     asset_type: str | None = None,
     category: str | None = None,
+    product_name: str | None = None,
     slot_hint: str | None = None,
     keyword: str | None = None,
     page: int = Query(default=1, ge=1),
@@ -84,6 +86,8 @@ async def list_assets(
         filters.append(Asset.asset_type == asset_type)
     if category:
         filters.append(Asset.category == category)
+    if product_name:
+        filters.append(Asset.product_name == product_name)
     if slot_hint:
         filters.append(Asset.slot_hint == slot_hint)
     if keyword:

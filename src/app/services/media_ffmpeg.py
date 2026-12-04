@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -76,7 +77,189 @@ def probe_media_file(file_path: Path) -> dict:
         "duration_sec": round(duration, 2),
         "width": int(v_stream["width"]) if v_stream and v_stream.get("width") else None,
         "height": int(v_stream["height"]) if v_stream and v_stream.get("height") else None,
+        "video_codec": v_stream.get("codec_name") if v_stream else None,
+        "pix_fmt": v_stream.get("pix_fmt") if v_stream else None,
+        "audio_codec": a_stream.get("codec_name") if a_stream else None,
         "has_audio": a_stream is not None,
+    }
+
+
+def _parse_ts_token(token: str) -> float:
+    t = token.strip()
+    if ":" in t:
+        parts = [float(p) for p in t.split(":")]
+        if len(parts) == 2:
+            return parts[0] * 60.0 + parts[1]
+        if len(parts) == 3:
+            return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+    return float(t)
+
+
+def parse_violation_ranges(ranges_str: str | None) -> list[tuple[float, float]]:
+    """Parse violation time ranges like '00:00-00:03; 00:30-00:32' or '0-3,30-32' into merged sorted intervals."""
+    if not ranges_str or not ranges_str.strip():
+        return []
+    raw_intervals: list[tuple[float, float]] = []
+    for part in re.split(r"[;；,，\n]+", ranges_str.strip()):
+        part = part.strip()
+        if not part or "-" not in part:
+            continue
+        a, b = part.split("-", 1)
+        try:
+            s, e = _parse_ts_token(a), _parse_ts_token(b)
+            if e > s >= 0:
+                raw_intervals.append((s, e))
+        except ValueError:
+            continue
+    if not raw_intervals:
+        return []
+    raw_intervals.sort()
+    merged: list[tuple[float, float]] = [raw_intervals[0]]
+    for s, e in raw_intervals[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + 0.1:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def verify_video_healthy(file_path: Path) -> dict:
+    """Mandatory health gate ensuring repaired video is playable, H.264/yuv420p, with valid audio stream."""
+    meta = probe_media_file(file_path)
+    issues: list[str] = []
+    if meta["duration_sec"] < 0.5:
+        issues.append("视频时长异常(<0.5s)")
+    if not meta["width"] or not meta["height"]:
+        issues.append("缺失有效视频画面流")
+    if meta["video_codec"] != "h264":
+        issues.append(f"视频编码非标准 H.264 ({meta['video_codec']})")
+    if meta["pix_fmt"] != "yuv420p":
+        issues.append(f"像素格式非兼容性最佳的 yuv420p ({meta['pix_fmt']})")
+    if not meta["has_audio"]:
+        issues.append("缺失音频流")
+    if file_path.stat().st_size < 1024:
+        issues.append("输出文件过小")
+    return {"healthy": len(issues) == 0, "issues": issues, "meta": meta}
+
+
+def run_repair_rejected_video_local(
+    input_mp4: Path,
+    output_mp4: Path,
+    violation_ranges_str: str | None = None,
+    color_filter: str = "warm_clean",
+    subtle_dedup_crop: bool = True,
+    normalize_audio: bool = True,
+) -> dict:
+    """
+    One-click repair for rejected ad videos:
+    1. Optionally excises exact violation second intervals (e.g. '00:00-00:03; 00:30-00:32').
+    2. Standardizes to H.264 / yuv420p / 30fps CFR / AAC 44.1kHz stereo + faststart + genpts (fixes A/V desync & processing error).
+    3. Strips old metadata (-map_metadata -1), applies subtle 2% dedup zoom/filter & audio normalization (new MD5).
+    4. Runs mandatory `verify_video_healthy` gate before returning.
+    """
+    ffmpeg = resolve_media_bin("ffmpeg")
+    before_meta = probe_media_file(input_mp4)
+    before_md5 = compute_file_md5(input_mp4)
+    total_dur = float(before_meta["duration_sec"])
+
+    # Compute kept intervals after removing violation seconds
+    cut_intervals = parse_violation_ranges(violation_ranges_str)
+    keep_intervals: list[tuple[float, float]] = []
+    if cut_intervals and total_dur > 0:
+        cursor = 0.0
+        for cs, ce in cut_intervals:
+            if cs > cursor + 0.15:
+                keep_intervals.append((cursor, min(cs, total_dur)))
+            cursor = max(cursor, min(ce, total_dur))
+        if cursor < total_dur - 0.15:
+            keep_intervals.append((cursor, total_dur))
+    if not keep_intervals:
+        keep_intervals = [(0.0, total_dur)]
+
+    # Build video & audio standardization chain
+    v_filters: list[str] = ["fps=30"]
+    if subtle_dedup_crop:
+        # Subtle 2% zoom-crop changes pixel hash without visible quality loss
+        v_filters.append("crop=iw*0.98:ih*0.98,scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    else:
+        v_filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    color_expr = FILTER_PRESETS.get(color_filter, "")
+    if color_expr:
+        v_filters.append(color_expr)
+    v_filters.append("format=yuv420p")
+    v_tail = ",".join(v_filters)
+
+    a_tail = "aformat=sample_rates=44100:channel_layouts=stereo"
+    if normalize_audio:
+        a_tail += ",loudnorm=I=-16:TP=-1.5:LRA=11"
+
+    filter_parts: list[str] = []
+    if len(keep_intervals) == 1 and keep_intervals[0][0] <= 0.05 and keep_intervals[0][1] >= total_dur - 0.1:
+        filter_parts.append(f"[0:v]{v_tail}[vout]")
+        if before_meta["has_audio"]:
+            filter_parts.append(f"[0:a]{a_tail}[aout]")
+        else:
+            filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={max(total_dur, 0.5):.2f}[aout]")
+    else:
+        concat_inputs: list[str] = []
+        for idx, (ks, ke) in enumerate(keep_intervals):
+            filter_parts.append(f"[0:v]trim=start={ks:.2f}:end={ke:.2f},setpts=PTS-STARTPTS[vt{idx}]")
+            if before_meta["has_audio"]:
+                filter_parts.append(f"[0:a]atrim=start={ks:.2f}:end={ke:.2f},asetpts=PTS-STARTPTS[at{idx}]")
+            else:
+                filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={max(ke - ks, 0.2):.2f}[at{idx}]")
+            concat_inputs.append(f"[vt{idx}][at{idx}]")
+        filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(keep_intervals)}:v=1:a=1[vc][ac]")
+        filter_parts.append(f"[vc]{v_tail}[vout]")
+        filter_parts.append(f"[ac]{a_tail}[aout]")
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-fflags",
+        "+genpts",
+        "-i",
+        str(input_mp4),
+        "-filter_complex",
+        ";".join(filter_parts),
+        "-map",
+        "[vout]",
+        "-map",
+        "[aout]",
+        "-map_metadata",
+        "-1",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "22",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(output_mp4),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg 拒审视频修复失败: {proc.stderr[-500:]}")
+
+    health = verify_video_healthy(output_mp4)
+    if not health["healthy"]:
+        raise RuntimeError(f"修复后视频未通过正常性体检：{'; '.join(health['issues'])}")
+
+    after_md5 = compute_file_md5(output_mp4)
+    return {
+        "before_meta": before_meta,
+        "after_meta": health["meta"],
+        "before_md5": before_md5,
+        "after_md5": after_md5,
+        "md5_changed": before_md5 != after_md5,
+        "excised_ranges": cut_intervals,
+        "healthy": True,
     }
 
 
@@ -372,5 +555,66 @@ async def concat_assets_to_finished(
         await db.commit()
         await db.refresh(finished)
         return finished
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def repair_rejected_video_and_save(
+    db: AsyncSession,
+    user: User,
+    raw_bytes: bytes,
+    title: str,
+    product_name: str | None = None,
+    violation_ranges_str: str | None = None,
+    color_filter: str = "warm_clean",
+    subtle_dedup_crop: bool = True,
+    normalize_audio: bool = True,
+) -> tuple[Asset, dict]:
+    """Repair uploaded rejected MP4 via FFmpeg, enforce health gate, upload clean MP4 to MinIO & register Asset."""
+    work_dir = _get_work_tmp_dir() / f"repair_{uuid.uuid4().hex[:8]}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        src_path = work_dir / "rejected_in.mp4"
+        out_path = work_dir / "repaired_out.mp4"
+        src_path.write_bytes(raw_bytes)
+
+        report = run_repair_rejected_video_local(
+            input_mp4=src_path,
+            output_mp4=out_path,
+            violation_ranges_str=violation_ranges_str,
+            color_filter=color_filter,
+            subtle_dedup_crop=subtle_dedup_crop,
+            normalize_audio=normalize_audio,
+        )
+
+        out_key = f"team_{user.team_id}/finished/repaired_{uuid.uuid4().hex}.mp4"
+        storage.upload_file(str(out_path), out_key, content_type="video/mp4")
+
+        after_meta = report["after_meta"]
+        repaired_asset = Asset(
+            team_id=user.team_id,
+            title=title,
+            asset_type=AssetType.FINISHED.value,
+            product_name=product_name,
+            object_key=out_key,
+            file_md5=report["after_md5"],
+            file_size_bytes=out_path.stat().st_size,
+            duration_sec=after_meta["duration_sec"],
+            width=after_meta["width"],
+            height=after_meta["height"],
+            rights_verified=True,
+            status="ready",
+            tags={
+                "repaired_from_rejected": True,
+                "before_md5": report["before_md5"],
+                "excised_ranges": report["excised_ranges"],
+                "color_filter": color_filter,
+            },
+            created_by=user.id,
+        )
+        db.add(repaired_asset)
+        await db.commit()
+        await db.refresh(repaired_asset)
+        return repaired_asset, report
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

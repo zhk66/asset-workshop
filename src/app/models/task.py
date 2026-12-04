@@ -1,18 +1,20 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin
 
 
 class Task(Base, TimestampMixin):
-    """Operator-assigned or open-pool production tasks for editors."""
+    """Operator/admin-dispatched replication tasks (1-5 stars priority) or open-pool tasks."""
 
     __tablename__ = "tasks"
     __table_args__ = (
         Index("ix_tasks_team_status", "team_id", "status"),
         Index("ix_tasks_team_assignee", "team_id", "assigned_to"),
+        Index("ix_tasks_team_priority", "team_id", "priority_stars", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -22,6 +24,10 @@ class Task(Base, TimestampMixin):
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), nullable=False, index=True)
     script_id: Mapped[int | None] = mapped_column(ForeignKey("scripts.id"), nullable=True)
     task_mode: Mapped[str] = mapped_column(String(16), default="open", nullable=False)  # assigned | open
+    priority_stars: Mapped[int] = mapped_column(Integer, default=3, server_default="3", nullable=False)  # 1..5
+    production_mode: Mapped[str] = mapped_column(String(16), default="remix", server_default="remix", nullable=False)  # remix | generate
+    prompt_template_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    generated_prompts_json: Mapped[list] = mapped_column(JSONB, default=list, server_default="[]", nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="open", nullable=False)  # open/in_progress/submitted/done/cancelled
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
     assigned_to: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

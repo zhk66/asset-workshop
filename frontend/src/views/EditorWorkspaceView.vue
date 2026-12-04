@@ -10,21 +10,37 @@
     />
 
     <el-tabs v-model="tab" type="border-card" @tab-change="onTabChange">
-      <el-tab-pane label="开放任务大厅（抢单）" name="open_pool">
+      <el-tab-pane label="开放任务大厅（抢单 · 星级高置顶）" name="open_pool">
         <el-table :data="tasks" stripe>
-          <el-table-column prop="id" label="任务ID" width="80" />
-          <el-table-column prop="title" label="任务标题" min-width="200" />
-          <el-table-column prop="asset_title" label="关联源素材" min-width="180" />
-          <el-table-column label="并发锁占用" width="130">
+          <el-table-column label="紧急度" width="115">
             <template #default="{ row }">
-              <el-tag :type="row.active_asset_claims >= row.max_asset_claims ? 'danger' : 'success'">
+              <el-tag :type="row.priority_stars >= 5 ? 'danger' : row.priority_stars >= 4 ? 'warning' : 'info'" size="small">
+                {{ "★".repeat(row.priority_stars || 3) }} ({{ row.priority_stars || 3 }}星)
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="模式" width="85">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.production_mode === 'generate' ? 'primary' : 'success'">
+                {{ row.production_mode === "generate" ? "AI生成" : "混剪" }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="title" label="任务标题" min-width="180" />
+          <el-table-column prop="asset_title" label="复刻目标视频" min-width="160" />
+          <el-table-column label="并发锁占用" width="115">
+            <template #default="{ row }">
+              <el-tag :type="row.active_asset_claims >= row.max_asset_claims ? 'danger' : 'success'" size="small">
                 {{ row.active_asset_claims }} / {{ row.max_asset_claims }} 人
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="200">
+          <el-table-column label="操作" width="250">
             <template #default="{ row }">
-              <el-button link type="primary" @click="previewAsset(row.asset_id)">在线预览</el-button>
+              <el-button link type="primary" @click="previewAsset(row.asset_id)">看目标片</el-button>
+              <el-button v-if="row.generated_prompts?.length" link type="warning" @click="openTaskPrompts(row)">
+                提示词({{ row.generated_prompts.length }})
+              </el-button>
               <el-button
                 size="small"
                 type="primary"
@@ -40,14 +56,23 @@
 
       <el-tab-pane label="我的任务" name="mine">
         <el-table :data="tasks" stripe>
-          <el-table-column prop="id" label="任务ID" width="80" />
-          <el-table-column prop="title" label="任务标题" min-width="190" />
-          <el-table-column prop="asset_title" label="关联源素材" min-width="160" />
-          <el-table-column prop="output_asset_title" label="已交成片" min-width="150" show-overflow-tooltip />
-          <el-table-column prop="status" label="状态" width="105" />
-          <el-table-column label="操作" width="320">
+          <el-table-column label="紧急度" width="110">
             <template #default="{ row }">
-              <el-button link type="primary" @click="previewAsset(row.asset_id)">看源片</el-button>
+              <el-tag :type="row.priority_stars >= 5 ? 'danger' : row.priority_stars >= 4 ? 'warning' : 'info'" size="small">
+                {{ "★".repeat(row.priority_stars || 3) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="title" label="任务标题" min-width="170" />
+          <el-table-column prop="asset_title" label="复刻目标视频" min-width="150" />
+          <el-table-column prop="output_asset_title" label="已交成片" min-width="140" show-overflow-tooltip />
+          <el-table-column prop="status" label="状态" width="95" />
+          <el-table-column label="操作" width="370">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="previewAsset(row.asset_id)">看目标片</el-button>
+              <el-button v-if="row.generated_prompts?.length" link type="warning" @click="openTaskPrompts(row)">
+                提示词({{ row.generated_prompts.length }})
+              </el-button>
               <el-button v-if="row.output_asset_id" link type="success" @click="previewAsset(row.output_asset_id)">看成片</el-button>
               <el-button v-if="row.status === 'open'" size="small" type="primary" @click="claimTask(row.id)">
                 确认接单
@@ -61,6 +86,10 @@
             </template>
           </el-table-column>
         </el-table>
+      </el-tab-pane>
+
+      <el-tab-pane label="爆款复刻 & 提示词批量生成" name="replicate">
+        <EditorReplicationTab />
       </el-tab-pane>
 
       <el-tab-pane label="素材整理 & 自主上传/截片段" name="my_assets">
@@ -94,6 +123,7 @@
     <el-dialog v-model="uploadDialog" title="自主上传素材或成片（直传 MinIO）" width="460px">
       <el-form :model="newAsset" label-width="90px">
         <el-form-item label="标题"><el-input v-model="newAsset.title" /></el-form-item>
+        <el-form-item label="所属产品"><el-input v-model="newAsset.product_name" placeholder="同产品混剪校验必填，如：草本热敷贴" /></el-form-item>
         <el-form-item label="素材类型">
           <el-select v-model="newAsset.asset_type" style="width: 100%">
             <el-option label="自主制作成片" value="finished" />
@@ -171,6 +201,20 @@
     <el-dialog v-model="previewDialog" title="视频在线流式预览（无需下载）" width="640px" @closed="previewUrl = ''">
       <video v-if="previewUrl" :src="previewUrl" controls style="width: 100%; max-height: 460px; background: #000" />
     </el-dialog>
+
+    <!-- 查看任务自动生成的提示词 -->
+    <el-dialog v-model="promptsDialog" :title="`复刻任务提示词 · ${promptTaskTitle}`" width="680px">
+      <div v-for="p in taskPrompts" :key="p.id" style="border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px; margin-bottom: 10px">
+        <div style="display: flex; justify-content: space-between; margin-bottom: 6px">
+          <div>
+            <el-tag size="small">{{ p.granularity_label }}</el-tag>
+            <strong style="margin-left: 6px">{{ p.scene_tag }}</strong>
+          </div>
+          <el-button link type="primary" size="small" @click="copyPromptText(p.prompt_text)">复制</el-button>
+        </div>
+        <div style="font-size: 13px; line-height: 1.6">{{ p.prompt_text }}</div>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
@@ -179,6 +223,7 @@ import { onMounted, reactive, ref } from "vue";
 import { ElMessage } from "element-plus";
 import { apiRequest } from "../api/client";
 import BatchProductionTab from "../components/BatchProductionTab.vue";
+import EditorReplicationTab from "../components/EditorReplicationTab.vue";
 
 const tab = ref("open_pool");
 const tasks = ref<any[]>([]);
@@ -187,6 +232,10 @@ const assetKeyword = ref("");
 const previewDialog = ref(false);
 const previewUrl = ref("");
 
+const promptsDialog = ref(false);
+const promptTaskTitle = ref("");
+const taskPrompts = ref<any[]>([]);
+
 const submitDialog = ref(false);
 const uploading = ref(false);
 const selectedFile = ref<File | null>(null);
@@ -194,7 +243,18 @@ const submitForm = reactive({ task_id: 0, title: "" });
 
 const uploadDialog = ref(false);
 const assetFile = ref<File | null>(null);
-const newAsset = reactive({ title: "", asset_type: "finished", slot_hint: "01" });
+const newAsset = reactive({ title: "", product_name: "", asset_type: "finished", slot_hint: "01" });
+
+function openTaskPrompts(row: any) {
+  promptTaskTitle.value = row.title;
+  taskPrompts.value = row.generated_prompts || [];
+  promptsDialog.value = true;
+}
+
+async function copyPromptText(text: string) {
+  await navigator.clipboard.writeText(text);
+  ElMessage.success("已复制提示词");
+}
 
 const mediaBusy = ref(false);
 const clipDialog = ref(false);

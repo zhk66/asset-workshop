@@ -1,13 +1,32 @@
 <template>
   <div class="ads-monitor">
+    <div class="top-export-bar">
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+        <el-date-picker
+          v-model="exportDate"
+          type="date"
+          value-format="YYYY-MM-DD"
+          placeholder="选择归档/导出日期（默认昨天）"
+          size="small"
+          style="width: 190px"
+        />
+        <el-button type="success" size="small" :loading="exporting" @click="exportDailyReport">
+          一键导出昨日结构化表格 + 优化建议（同步归档 NAS）
+        </el-button>
+        <el-button type="warning" size="small" plain @click="openGuardrails">
+          查看生成必读合规红线文件（自动去重）
+        </el-button>
+      </div>
+    </div>
+
     <el-tabs v-model="subTab" type="card">
-      <!-- 1. 实时拒审监控台 -->
-      <el-tab-pane label="实时拒审监控（精简定位ID + 拒审原因 + 时间）" name="rejections">
+      <!-- 1. 实时拒审监控台（含违规秒数 & 违规口播，零截图存储成本） -->
+      <el-tab-pane label="实时拒审监控（精准定位ID + 违规秒数 + 拒审原因）" name="rejections">
         <div class="toolbar-row">
           <div class="filters">
-            <el-input v-model="rejFilter.uid" placeholder="按 UID (账户ID) 定位" style="width: 170px" clearable @change="loadRejections" />
-            <el-input v-model="rejFilter.dcid" placeholder="按 DCID / 组件ID 定位" style="width: 190px" clearable @change="loadRejections" />
-            <el-input v-model="rejFilter.keyword" placeholder="搜索拒审原因" style="width: 180px" clearable @change="loadRejections" />
+            <el-input v-model="rejFilter.uid" placeholder="按 UID (账户ID) 定位" style="width: 165px" clearable @change="loadRejections" />
+            <el-input v-model="rejFilter.dcid" placeholder="按 DCID / 组件ID 定位" style="width: 185px" clearable @change="loadRejections" />
+            <el-input v-model="rejFilter.keyword" placeholder="搜索拒审原因" style="width: 170px" clearable @change="loadRejections" />
             <el-button type="primary" plain @click="loadRejections">刷新监控</el-button>
             <el-switch v-model="autoRefresh" active-text="30s 实时轮询" @change="toggleAutoRefresh" />
           </div>
@@ -19,44 +38,37 @@
           </div>
         </div>
 
-        <el-alert
-          type="info"
-          show-icon
-          :closable="false"
-          style="margin-bottom: 12px"
-          title="API 实时推送与轮询双通道已就绪"
-          description="Webhook 实时接收地址：POST /api/v1/ads/tencent/webhook（官方 sha1 验签）；内网定时轮询：POST /api/v1/ads/tencent/poll-now。已过滤掉服务商/行业/指纹等 11 列杂项，只保留精准定位 ID、拒审原因与时间。"
-        />
-
         <el-row :gutter="16">
           <el-col :span="16">
             <el-table :data="rejections" size="small" stripe max-height="520">
-              <el-table-column label="最后审核时间" width="155">
+              <el-table-column label="最后审核时间" width="150">
                 <template #default="{ row }">{{ fmtTime(row.reviewed_at || row.report_date) }}</template>
               </el-table-column>
-              <el-table-column label="UID (账户)" width="120">
+              <el-table-column label="UID (账户)" width="115">
                 <template #default="{ row }">
                   <el-button link type="primary" size="small" @click="copyText(row.account_uid)">
                     {{ row.account_uid }}
                   </el-button>
                 </template>
               </el-table-column>
-              <el-table-column prop="account_name" label="客户名称" width="130" show-overflow-tooltip />
-              <el-table-column label="DCID (创意ID)" width="135">
+              <el-table-column label="DCID (创意ID)" width="130">
                 <template #default="{ row }">
                   <el-button link type="success" size="small" @click="copyText(row.creative_id)">
                     {{ row.creative_id }}
                   </el-button>
                 </template>
               </el-table-column>
-              <el-table-column prop="ad_id" label="AID" width="130" show-overflow-tooltip />
-              <el-table-column prop="component_id" label="组件ID" width="140" show-overflow-tooltip />
-              <el-table-column prop="reject_reason" label="拒绝原因" min-width="220" show-overflow-tooltip />
-              <el-table-column label="来源" width="85">
+              <el-table-column prop="violation_time_ranges" label="违规秒数" width="115">
                 <template #default="{ row }">
-                  <el-tag size="small" :type="row.source === 'tencent_webhook' ? 'danger' : 'info'">
-                    {{ row.source === "tencent_webhook" ? "实时推送" : "报表导入" }}
-                  </el-tag>
+                  <el-tag v-if="row.violation_time_ranges" type="danger" size="small">{{ row.violation_time_ranges }}</el-tag>
+                  <span v-else>-</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="violation_speech" label="违规口播" width="150" show-overflow-tooltip />
+              <el-table-column prop="reject_reason" label="拒绝原因" min-width="200" show-overflow-tooltip />
+              <el-table-column label="修复" width="75">
+                <template #default="{ row }">
+                  <el-button link type="danger" size="small" @click="jumpToRepair(row)">去修复</el-button>
                 </template>
               </el-table-column>
             </el-table>
@@ -74,7 +86,7 @@
           <el-col :span="8">
             <el-card shadow="never">
               <template #header><span>Top 拒审点 &amp; 动态拒审概率</span></template>
-              <div ref="rejectChartEl" style="width: 100%; height: 320px" />
+              <div ref="rejectChartEl" style="width: 100%; height: 300px" />
               <el-table :data="topReasons" size="small" max-height="220" style="margin-top: 8px">
                 <el-table-column prop="trigger_point" label="拒审点" show-overflow-tooltip />
                 <el-table-column prop="count" label="次数" width="60" />
@@ -87,7 +99,7 @@
         </el-row>
       </el-tab-pane>
 
-      <!-- 2. 核心投放台账（消耗 / 转化 / ROI / 初次投放时间） -->
+      <!-- 2. 核心投放台账 -->
       <el-tab-pane label="核心消耗看板（消耗 / 转化 / ROI / 初次投放时间）" name="metrics">
         <div class="toolbar-row">
           <div class="filters">
@@ -131,10 +143,102 @@
           />
         </div>
       </el-tab-pane>
+
+      <!-- 3. 拒审视频一键修复并正常上传 -->
+      <el-tab-pane label="拒审视频一键修复上传（FFmpeg 体检合格再入库）" name="repair">
+        <el-card shadow="never">
+          <template #header><span>一键修复拒审视频（规范重编码 H.264/AAC + 裁除违规秒数 + 音画同步 + 响度标准 + 重写 MD5）</span></template>
+          <el-form :model="repairForm" label-width="135px" size="small">
+            <el-form-item label="选择拒审 MP4">
+              <input type="file" accept="video/*" @change="onRepairFileSelect" />
+            </el-form-item>
+            <el-row :gutter="14">
+              <el-col :span="12">
+                <el-form-item label="修复后标题"><el-input v-model="repairForm.title" placeholder="自动命名或手动填写" /></el-form-item>
+              </el-col>
+              <el-col :span="12">
+                <el-form-item label="所属产品"><el-input v-model="repairForm.product_name" placeholder="如：草本热敷贴" /></el-form-item>
+              </el-col>
+            </el-row>
+            <el-form-item label="裁除违规秒数(可选)">
+              <el-input v-model="repairForm.violation_ranges" placeholder="如：00:00-00:03; 00:30-00:32（留空则保留全片仅做规范修复与去重）" />
+            </el-form-item>
+            <el-row :gutter="14">
+              <el-col :span="8">
+                <el-form-item label="轻度去重滤镜">
+                  <el-select v-model="repairForm.color_filter" style="width: 100%">
+                    <el-option label="自然提亮 (warm_clean)" value="warm_clean" />
+                    <el-option label="高清锐化 (cool_sharp)" value="cool_sharp" />
+                    <el-option label="高饱和广告风 (vivid_ad)" value="vivid_ad" />
+                    <el-option label="不加滤镜" value="none" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+              <el-col :span="8">
+                <el-form-item label="去重微裁 + 剥元数据">
+                  <el-switch v-model="repairForm.subtle_dedup_crop" active-text="开启" />
+                </el-form-item>
+              </el-col>
+              <el-col :span="8">
+                <el-form-item label="音频响度标准化">
+                  <el-switch v-model="repairForm.normalize_audio" active-text="防无声/爆音" />
+                </el-form-item>
+              </el-col>
+            </el-row>
+            <el-button type="danger" :loading="repairing" @click="submitRepair">
+              一键修复并通过体检上传入库
+            </el-button>
+          </el-form>
+
+          <div v-if="repairResult" class="repair-report">
+            <el-alert
+              type="success"
+              :title="`修复成功并通过正常视频强制体检！新 MD5：${repairResult.repair_report.after_md5}`"
+              show-icon
+              :closable="false"
+              style="margin-bottom: 12px"
+            >
+              <div style="font-size: 12px">
+                修复前：{{ repairResult.repair_report.before_meta.duration_sec }}s ({{ repairResult.repair_report.before_meta.video_codec }})
+                → 修复后：{{ repairResult.repair_report.after_meta.duration_sec }}s ({{ repairResult.repair_report.after_meta.video_codec }} / {{ repairResult.repair_report.after_meta.pix_fmt }} / {{ repairResult.repair_report.after_meta.audio_codec }})
+                · MD5 已重置：{{ repairResult.repair_report.md5_changed ? "是" : "否" }}
+              </div>
+            </el-alert>
+            <video :src="repairResult.asset.preview_url" controls style="width: 100%; max-height: 360px; background: #000" />
+          </div>
+        </el-card>
+      </el-tab-pane>
     </el-tabs>
 
     <el-dialog v-model="trendDialog" :title="`单条创意消耗趋势 · ${trendCreativeId}`" width="640px">
       <div ref="trendChartEl" style="width: 100%; height: 320px" />
+    </el-dialog>
+
+    <el-dialog v-model="exportDialog" :title="`每日归档与优化建议 (${exportSummary?.date || ''})`" width="680px">
+      <div v-if="exportSummary">
+        <p style="margin-top: 0; font-size: 13px">
+          已归档至 NAS/MinIO 目录：<code>{{ exportSummary.archive_prefix }}</code> ·
+          消耗 <strong>¥{{ exportSummary.summary.total_cost }}</strong> ·
+          转化 <strong>{{ exportSummary.summary.total_conversions }}</strong> ·
+          ROI <strong>{{ exportSummary.summary.overall_roi }}</strong> ·
+          拒审 <strong>{{ exportSummary.summary.total_rejects }}</strong> 次
+        </p>
+        <div style="margin-bottom: 12px">
+          <a :href="exportSummary.download_url" target="_blank" rel="noopener">
+            <el-button type="primary" size="small">下载结构化复盘表格 (CSV/Excel)</el-button>
+          </a>
+        </div>
+        <el-table :data="exportSummary.top_advice" size="small" stripe>
+          <el-table-column prop="rule" label="高发拒审规则" min-width="180" show-overflow-tooltip />
+          <el-table-column prop="count" label="次数" width="65" />
+          <el-table-column prop="violation_seconds" label="违规秒数" width="100" />
+          <el-table-column prop="advice" label="可执行修改建议" min-width="200" />
+        </el-table>
+      </div>
+    </el-dialog>
+
+    <el-dialog v-model="grDialog" title="生成视频必读 · 去重合规红线文件 (compliance_guardrails.md)" width="680px">
+      <pre style="white-space: pre-wrap; max-height: 460px; overflow-y: auto; font-size: 12px; background: #f8fafc; padding: 12px">{{ guardrailMd }}</pre>
     </el-dialog>
   </div>
 </template>
@@ -148,6 +252,13 @@ import { apiRequest } from "../api/client";
 const subTab = ref("rejections");
 const autoRefresh = ref(false);
 let pollTimer: number | null = null;
+
+const exportDate = ref("");
+const exporting = ref(false);
+const exportDialog = ref(false);
+const exportSummary = ref<any | null>(null);
+const grDialog = ref(false);
+const guardrailMd = ref("");
 
 const xlsxInput = ref<HTMLInputElement | null>(null);
 const csvInput = ref<HTMLInputElement | null>(null);
@@ -172,6 +283,18 @@ const trendCreativeId = ref("");
 const trendChartEl = ref<HTMLDivElement | null>(null);
 let trendChart: echarts.ECharts | null = null;
 
+const repairFile = ref<File | null>(null);
+const repairing = ref(false);
+const repairResult = ref<any | null>(null);
+const repairForm = reactive({
+  title: "",
+  product_name: "草本热敷贴",
+  violation_ranges: "",
+  color_filter: "warm_clean",
+  subtle_dedup_crop: true,
+  normalize_audio: true,
+});
+
 function fmtTime(val: string | null) {
   if (!val) return "-";
   return val.replace("T", " ").slice(0, 19);
@@ -184,6 +307,65 @@ async function copyText(val: string) {
   } catch {
     ElMessage.info(val);
   }
+}
+
+function jumpToRepair(row: any) {
+  repairForm.violation_ranges = row.violation_time_ranges || "";
+  repairForm.title = `修复版-${row.creative_id}`;
+  subTab.value = "repair";
+}
+
+function onRepairFileSelect(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0] || null;
+  repairFile.value = f;
+  if (f && !repairForm.title) {
+    repairForm.title = `${f.name.replace(/\.[^/.]+$/, "")}-已修复正常版`;
+  }
+}
+
+async function submitRepair() {
+  if (!repairFile.value) {
+    ElMessage.warning("请先选择要修复的拒审 MP4 视频");
+    return;
+  }
+  repairing.value = true;
+  repairResult.value = null;
+  try {
+    const fd = new FormData();
+    fd.append("file", repairFile.value);
+    fd.append("title", repairForm.title);
+    fd.append("product_name", repairForm.product_name);
+    fd.append("violation_ranges", repairForm.violation_ranges);
+    fd.append("color_filter", repairForm.color_filter);
+    fd.append("subtle_dedup_crop", String(repairForm.subtle_dedup_crop));
+    fd.append("normalize_audio", String(repairForm.normalize_audio));
+    repairResult.value = await apiRequest<any>("/media/repair-rejected-video", { method: "POST", body: fd });
+    ElMessage.success("拒审视频一键修复完成并已通过体检入库");
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "修复失败");
+  } finally {
+    repairing.value = false;
+  }
+}
+
+async function exportDailyReport() {
+  exporting.value = true;
+  try {
+    const q = exportDate.value ? `?target_date=${encodeURIComponent(exportDate.value)}` : "";
+    exportSummary.value = await apiRequest<any>(`/ads/daily-export${q}`);
+    exportDialog.value = true;
+    ElMessage.success(`已归档 ${exportSummary.value.date} 数据至 NAS/MinIO 并生成复盘表`);
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "导出失败");
+  } finally {
+    exporting.value = false;
+  }
+}
+
+async function openGuardrails() {
+  const res = await apiRequest<any>("/prompts/guardrails");
+  guardrailMd.value = res.markdown;
+  grDialog.value = true;
 }
 
 async function loadRejections() {
@@ -223,7 +405,7 @@ async function onUploadRejectXlsx(e: Event) {
     const fd = new FormData();
     fd.append("file", file);
     const res = await apiRequest<any>("/ads/import-rejects", { method: "POST", body: fd });
-    ElMessage.success(`导入成功：${res.inserted_records} 条拒审记录，已同步更新 ${res.updated_trigger_points} 个高频拒审点概率`);
+    ElMessage.success(`导入成功：${res.inserted_records} 条拒审记录，已去重同步至合规红线文件（共 ${res.guardrail_unique_rules} 条）`);
     await loadRejections();
   } catch (err: any) {
     ElMessage.error(err?.detail || "导入失败");
@@ -301,6 +483,13 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.top-export-bar {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 6px;
+}
 .toolbar-row {
   display: flex;
   justify-content: space-between;
@@ -319,5 +508,8 @@ onBeforeUnmount(() => {
   margin-top: 12px;
   display: flex;
   justify-content: flex-end;
+}
+.repair-report {
+  margin-top: 16px;
 }
 </style>

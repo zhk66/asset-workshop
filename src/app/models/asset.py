@@ -40,6 +40,7 @@ class Asset(Base, TimestampMixin):
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     asset_type: Mapped[str] = mapped_column(String(32), default=AssetType.RAW_CLIP.value, nullable=False)
     category: Mapped[str | None] = mapped_column(String(64), nullable=True)  # 大健康 / 快消品 等
+    product_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)  # 同产品混剪校验
     slot_hint: Mapped[str | None] = mapped_column(String(8), nullable=True)  # 01..07 / A..G 建议槽位
     object_key: Mapped[str] = mapped_column(String(512), nullable=False)
     cover_key: Mapped[str | None] = mapped_column(String(512), nullable=True)

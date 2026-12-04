@@ -119,6 +119,8 @@ class AdRejectLog(Base, TimestampMixin):
     report_date: Mapped[date] = mapped_column(Date, nullable=False)
     reject_reason: Mapped[str] = mapped_column(Text, nullable=False)
     trigger_point: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    violation_time_ranges: Mapped[str | None] = mapped_column(String(256), nullable=True)  # e.g. "00:00-00:03; 00:30-00:32"
+    violation_speech: Mapped[str | None] = mapped_column(Text, nullable=True)  # e.g. "00:00-00:02 深圳一女子..."
     has_appeal: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     reject_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     source: Mapped[str] = mapped_column(String(32), default="xlsx_import", nullable=False)

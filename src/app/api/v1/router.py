@@ -11,6 +11,7 @@ from app.api.v1 import (
     frameworks,
     health,
     media,
+    prompts,
     remix,
     scripts,
     tasks,
@@ -32,3 +33,4 @@ api_router.include_router(remix.router)
 api_router.include_router(batches.router)
 api_router.include_router(ads.router)
 api_router.include_router(media.router)
+api_router.include_router(prompts.router)
