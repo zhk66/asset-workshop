@@ -1,0 +1,66 @@
+import boto3
+from botocore.client import Config
+from botocore.exceptions import ClientError
+
+from app.core.config import get_settings
+
+
+class ObjectStorage:
+    """S3/MinIO client issuing presigned URLs so browsers stream directly without taxing FastAPI."""
+
+    def __init__(self) -> None:
+        s = get_settings()
+        self.bucket = s.s3_bucket
+        self._internal = boto3.client(
+            "s3",
+            endpoint_url=s.s3_endpoint_url,
+            aws_access_key_id=s.s3_access_key,
+            aws_secret_access_key=s.s3_secret_key,
+            region_name=s.s3_region,
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        )
+        self._public = boto3.client(
+            "s3",
+            endpoint_url=s.s3_public_endpoint_url,
+            aws_access_key_id=s.s3_access_key,
+            aws_secret_access_key=s.s3_secret_key,
+            region_name=s.s3_region,
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        )
+
+    def check_health(self) -> bool:
+        try:
+            self._internal.head_bucket(Bucket=self.bucket)
+            return True
+        except ClientError:
+            return False
+
+    def generate_upload_url(
+        self,
+        object_key: str,
+        content_type: str = "video/mp4",
+        expires_in: int = 1800,
+    ) -> str:
+        return self._public.generate_presigned_url(
+            "put_object",
+            Params={
+                "Bucket": self.bucket,
+                "Key": object_key,
+                "ContentType": content_type,
+            },
+            ExpiresIn=expires_in,
+        )
+
+    def generate_preview_url(
+        self,
+        object_key: str,
+        expires_in: int = 3600,
+    ) -> str:
+        return self._public.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": self.bucket, "Key": object_key},
+            ExpiresIn=expires_in,
+        )
+
+
+storage = ObjectStorage()

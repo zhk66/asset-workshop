@@ -1,0 +1,48 @@
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "asset-workshop"
+    app_env: str = "dev"
+    debug: bool = True
+    secret_key: str = "dev-secret-key-change-me"
+    access_token_expire_minutes: int = 720
+    cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+    database_url: str = (
+        "postgresql+asyncpg://aw_admin:aw_dev_pass_change_me@192.168.139.128:5432/asset_workshop"
+    )
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+
+    redis_url: str = "redis://:aw_redis_pass_change_me@192.168.139.128:6379/0"
+
+    s3_endpoint_url: str = "http://192.168.139.128:9000"
+    s3_public_endpoint_url: str = "http://192.168.139.128:9000"
+    s3_access_key: str = "aw_minio"
+    s3_secret_key: str = "aw_minio_pass_change_me"
+    s3_bucket: str = "asset-workshop"
+    s3_region: str = "us-east-1"
+
+    llm_provider: str = "mock"
+    llm_api_base: str = ""
+    llm_api_key: str = ""
+    llm_model: str = "qwen-plus"
+    vision_model: str = "qwen-vl-plus"
+    tts_provider: str = "mock"
+    lipsync_provider: str = "mock"
+
+    tencent_ads_client_id: str = ""
+    tencent_ads_client_secret: str = ""
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

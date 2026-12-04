@@ -1,0 +1,140 @@
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class UserOut(BaseModel):
+    id: int
+    team_id: int
+    username: str
+    display_name: str
+    role: str
+    is_active: bool
+
+    model_config = {"from_attributes": True}
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
+
+
+class UserCreateRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=64)
+    display_name: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=6, max_length=128)
+    role: Literal["admin", "operator", "editor"] = "editor"
+
+
+class UserUpdateRequest(BaseModel):
+    display_name: str | None = None
+    role: Literal["admin", "operator", "editor"] | None = None
+    is_active: bool | None = None
+
+
+class UploadUrlRequest(BaseModel):
+    filename: str
+    asset_type: Literal["external_viral", "raw_clip", "avatar_base", "finished"] = "raw_clip"
+    content_type: str = "video/mp4"
+
+
+class UploadUrlResponse(BaseModel):
+    object_key: str
+    upload_url: str
+    expires_in: int = 1800
+
+
+class AssetCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    asset_type: Literal["external_viral", "raw_clip", "avatar_base", "finished"] = "raw_clip"
+    category: str | None = None
+    slot_hint: str | None = None
+    object_key: str
+    file_md5: str | None = None
+    file_size_bytes: int = 0
+    duration_sec: float | None = None
+    rights_verified: bool = True
+    max_concurrent_claims: int = Field(default=2, ge=1, le=5)
+    tags: dict = Field(default_factory=dict)
+
+
+class AssetOut(BaseModel):
+    id: int
+    team_id: int
+    title: str
+    asset_type: str
+    category: str | None
+    slot_hint: str | None
+    object_key: str
+    file_md5: str | None
+    file_size_bytes: int
+    duration_sec: float | None
+    rights_verified: bool
+    status: str
+    max_concurrent_claims: int
+    usage_count: int
+    active_claims: int = 0
+    first_launched_at: datetime | None
+    offlined_at: datetime | None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class PaginatedAssets(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    items: list[AssetOut]
+
+
+class FrameworkOut(BaseModel):
+    id: int
+    category: str
+    name: str
+    slots_definition: dict
+    description: str | None
+    is_builtin: bool
+
+    model_config = {"from_attributes": True}
+
+
+class TaskCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str | None = None
+    asset_id: int
+    task_mode: Literal["assigned", "open"] = "open"
+    assigned_to: int | None = None
+
+
+class TaskOut(BaseModel):
+    id: int
+    team_id: int
+    title: str
+    description: str | None
+    asset_id: int
+    asset_title: str | None = None
+    task_mode: str
+    status: str
+    created_by: int
+    assigned_to: int | None
+    assigned_name: str | None = None
+    active_asset_claims: int = 0
+    max_asset_claims: int = 2
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class RemixPreflightRequest(BaseModel):
+    slot_pools: dict[str, list[int]]  # {"01": [1,2], ..., "07": [9]}
+    requested_count: int = Field(default=5, ge=1, le=200)
+    min_hamming_distance: int = Field(default=4, ge=1, le=7)
+    seed: int | None = None
