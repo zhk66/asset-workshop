@@ -22,6 +22,8 @@ class BgmCreateRequest(BaseModel):
 
 
 def _serialize_bgm(track: BgmTrack, score: int = 0) -> dict:
+    ext = ".mp3" if track.object_key.lower().endswith(".mp3") else ".wav"
+    dl_name = f"{track.title}{ext}"
     return {
         "id": track.id,
         "title": track.title,
@@ -32,6 +34,7 @@ def _serialize_bgm(track: BgmTrack, score: int = 0) -> dict:
         "rights_verified": track.rights_verified,
         "match_score": score,
         "preview_url": storage.generate_preview_url(track.object_key, expires_in=3600),
+        "download_url": storage.generate_preview_url(track.object_key, expires_in=3600, download_filename=dl_name),
     }
 
 
@@ -44,7 +47,7 @@ async def list_bgm(
     stmt = select(BgmTrack).where(BgmTrack.team_id == current_user.team_id)
     if video_type:
         stmt = stmt.where(BgmTrack.video_type == video_type)
-    stmt = stmt.order_by(BgmTrack.id.asc())
+    stmt = stmt.order_by(BgmTrack.id.desc())
     tracks = (await db.execute(stmt)).scalars().all()
     return [_serialize_bgm(t) for t in tracks]
 
@@ -83,7 +86,7 @@ async def recommend_bgm(
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_bgm(
     payload: BgmCreateRequest,
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     expected_prefix = f"team_{current_user.team_id}/"
@@ -103,3 +106,19 @@ async def create_bgm(
     await db.commit()
     await db.refresh(track)
     return _serialize_bgm(track)
+
+
+@router.delete("/{track_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_bgm(
+    track_id: int,
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    res = await db.execute(
+        select(BgmTrack).where(BgmTrack.id == track_id, BgmTrack.team_id == current_user.team_id)
+    )
+    track = res.scalar_one_or_none()
+    if track is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BGM 不存在")
+    await db.delete(track)
+    await db.commit()

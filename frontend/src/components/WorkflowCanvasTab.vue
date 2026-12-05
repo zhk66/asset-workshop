@@ -65,6 +65,11 @@
               <!-- Stage 2 Media / Render Node -->
               <div v-else class="wf-node-body">
                 <div class="wf-meta-line">{{ data.summary }}</div>
+                <div v-if="data.previewImages?.length" class="wf-kf-thumbs">
+                  <a v-for="(u, i) in data.previewImages" :key="i" :href="u" target="_blank" rel="noopener">
+                    <img :src="u" class="wf-kf-thumb" alt="首帧图" />
+                  </a>
+                </div>
                 <div v-if="data.extraLines?.length" class="wf-extra-list">
                   <div v-for="(line, i) in data.extraLines" :key="i" class="wf-extra-item">• {{ line }}</div>
                 </div>
@@ -89,17 +94,23 @@
           <el-select
             v-model="form.reference_asset_id"
             filterable
-            placeholder="选择参考爆款视频"
+            placeholder="选择参考爆款视频（悬停可预览）"
             size="small"
             style="width: 100%; margin-bottom: 8px"
             @change="onSelectRefAsset"
+            @visible-change="onDropdownToggle"
           >
             <el-option
               v-for="a in assets"
               :key="a.id"
               :label="`#${a.id} [${a.product_name || '未标品'}] ${a.title}`"
               :value="a.id"
-            />
+            >
+              <div class="hover-opt-row" @mouseenter="onHoverAsset(a, $event)" @mouseleave="scheduleHidePreview">
+                <span>#{{ a.id }} [{{ a.product_name || "未标品" }}] {{ a.title }}</span>
+                <span class="hover-opt-dur">{{ a.duration_sec ? `${a.duration_sec}s` : "" }}</span>
+              </div>
+            </el-option>
           </el-select>
 
           <el-input
@@ -108,12 +119,38 @@
             placeholder="产品名称（强校验同产品一致）"
             style="margin-bottom: 8px"
           />
-          <el-input
-            v-model="form.product_image_url"
-            size="small"
-            placeholder="产品参考图 URL（可选，用于一拖三视觉锚定）"
-            style="margin-bottom: 8px"
-          />
+
+          <!-- 图5 需求：产品参考图不要 URL，改为可拖拽上传 / 点击本地上传的可视化窗口 -->
+          <div
+            class="prod-dropzone"
+            :class="{ dragging: isDraggingImg, uploaded: !!form.product_image_url }"
+            @dragover.prevent="isDraggingImg = true"
+            @dragleave.prevent="isDraggingImg = false"
+            @drop.prevent="onDropProductImage"
+            @click="triggerProductFileInput"
+          >
+            <input
+              ref="prodFileInputRef"
+              type="file"
+              accept="image/*"
+              style="display: none"
+              @change="onPickProductImage"
+            />
+            <div v-if="uploadingProdImg" class="dropzone-placeholder">正在上传产品参考图到 MinIO...</div>
+            <div v-else-if="form.product_image_url" class="dropzone-preview">
+              <img :src="form.product_image_url" class="dropzone-img" alt="产品参考图" />
+              <div class="dropzone-preview-meta">
+                <div class="dropzone-name">{{ uploadedProdFilename || "已上传产品参考图" }}</div>
+                <div class="dropzone-hint">点击或拖入新图片可替换</div>
+                <el-button size="small" type="danger" link @click.stop="clearProductImage">移除图片</el-button>
+              </div>
+            </div>
+            <div v-else class="dropzone-placeholder">
+              <div class="dropzone-icon">🖼</div>
+              <div><strong>拖拽产品图到此处</strong>，或点击从本地上传</div>
+              <div class="dropzone-hint">支持 PNG / JPG / WEBP（一拖三锚定脚本/首帧/成片一致性）</div>
+            </div>
+          </div>
 
           <div class="row-2">
             <el-select v-model="form.production_mode" size="small" style="flex: 1">
@@ -167,7 +204,7 @@
           </el-radio-group>
 
           <div v-if="stage2Form.output_action === 'create_batch'" style="margin-top: 8px">
-            <div class="sec-label">混剪候选片段（可选 ≥3 个，将自动乱序排列）</div>
+            <div class="sec-label">混剪候选片段（可选 ≥3 个，悬停可预览）</div>
             <el-select
               v-model="stage2Form.candidate_asset_ids"
               multiple
@@ -176,13 +213,19 @@
               size="small"
               placeholder="留空则按分镜生成任务占位"
               style="width: 100%"
+              @visible-change="onDropdownToggle"
             >
               <el-option
                 v-for="a in assets"
                 :key="a.id"
                 :label="`#${a.id} [${a.product_name || '未标品'}] ${a.title}`"
                 :value="a.id"
-              />
+              >
+                <div class="hover-opt-row" @mouseenter="onHoverAsset(a, $event)" @mouseleave="scheduleHidePreview">
+                  <span>#{{ a.id }} [{{ a.product_name || "未标品" }}] {{ a.title }}</span>
+                  <span class="hover-opt-dur">{{ a.duration_sec ? `${a.duration_sec}s` : "" }}</span>
+                </div>
+              </el-option>
             </el-select>
           </div>
 
@@ -213,12 +256,48 @@
             已发布复刻任务：<strong>#{{ stage2Result.created_task_id }}</strong>（剪辑大厅已可见）
           </div>
           <div v-for="kf in stage2Result.keyframes" :key="kf.variant_index" class="kf-item">
-            <div class="kf-title">{{ kf.shot_title }}</div>
+            <div class="kf-title">
+              {{ kf.shot_title }}
+              <span v-if="kf.image_model" style="font-weight: 400; color: #9ca3af; margin-left: 6px">({{ kf.image_model }})</span>
+            </div>
+            <a v-if="kf.image_url" :href="kf.image_url" target="_blank" rel="noopener">
+              <img :src="kf.image_url" class="kf-panel-img" alt="生成首帧图" />
+            </a>
             <div class="kf-text">{{ kf.keyframe_prompt }}</div>
           </div>
         </div>
       </div>
     </div>
+
+    <!-- 图1 需求：下拉选素材时，鼠标悬停实时视频浮窗预览 -->
+    <Teleport to="body">
+      <div
+        v-if="hoverPreview.visible && hoverPreview.asset"
+        class="hover-preview-card"
+        :style="{ top: `${hoverPreview.top}px`, left: `${hoverPreview.left}px` }"
+        @mouseenter="cancelHidePreview"
+        @mouseleave="scheduleHidePreview"
+      >
+        <div class="hover-preview-title">
+          #{{ hoverPreview.asset.id }} · {{ hoverPreview.asset.title }}
+        </div>
+        <div class="hover-preview-meta">
+          产品：{{ hoverPreview.asset.product_name || "未标品" }} · 时长：{{ hoverPreview.asset.duration_sec ?? "?" }}s
+        </div>
+        <video
+          v-if="hoverPreview.url"
+          :key="hoverPreview.url"
+          :src="hoverPreview.url"
+          autoplay
+          muted
+          loop
+          playsinline
+          controls
+          class="hover-preview-video"
+        />
+        <div v-else class="hover-preview-loading">正在加载视频预览...</div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -230,6 +309,7 @@ import "@vue-flow/core/dist/theme-default.css";
 import { ElMessage } from "element-plus";
 import { apiRequest } from "../api/client";
 import { useAuthStore } from "../stores/auth";
+import { useAssetHoverPreview } from "../composables/useAssetHoverPreview";
 
 const auth = useAuthStore();
 const canDispatchTask = computed(() => auth.user?.role === "admin" || auth.user?.role === "operator");
@@ -246,6 +326,83 @@ const stage2Result = ref<any | null>(null);
 const flowNodes = ref<any[]>([]);
 const flowEdges = ref<any[]>([]);
 const editableTexts = reactive<Record<string, string>>({});
+
+// 图5：产品参考图拖拽 / 点击本地上传状态
+const prodFileInputRef = ref<HTMLInputElement | null>(null);
+const isDraggingImg = ref(false);
+const uploadingProdImg = ref(false);
+const uploadedProdFilename = ref("");
+
+// 图1：下拉选素材悬停视频预览（复用公共 composable）
+const {
+  hover: hoverPreview,
+  cancelHide: cancelHidePreview,
+  scheduleHide: scheduleHidePreview,
+  onDropdownToggle,
+  onHoverAsset,
+} = useAssetHoverPreview("left");
+
+function triggerProductFileInput() {
+  prodFileInputRef.value?.click();
+}
+
+function clearProductImage() {
+  form.product_image_url = "";
+  uploadedProdFilename.value = "";
+}
+
+async function uploadProductImageFile(file: File) {
+  if (!file.type.startsWith("image/")) {
+    ElMessage.warning("请上传 PNG / JPG / WEBP 格式的产品图片");
+    return;
+  }
+  uploadingProdImg.value = true;
+  try {
+    const presign = await apiRequest<{ object_key: string; upload_url: string; preview_url: string }>(
+      "/assets/upload-url",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          filename: file.name,
+          asset_type: "product_image",
+          content_type: file.type || "image/png",
+        }),
+      }
+    );
+    const putRes = await fetch(presign.upload_url, {
+      method: "PUT",
+      headers: { "Content-Type": file.type || "image/png" },
+      body: file,
+    });
+    if (!putRes.ok) {
+      throw { detail: `图片上传存储失败 (HTTP ${putRes.status})` };
+    }
+    form.product_image_url = presign.preview_url;
+    uploadedProdFilename.value = file.name;
+    // Sync into live canvas node immediately if Stage 1 already exists
+    flowNodes.value = flowNodes.value.map((n) =>
+      n.id === "product_image" ? { ...n, data: { ...n.data, image_url: presign.preview_url } } : n
+    );
+    ElMessage.success("产品参考图已上传，将一拖三锚定脚本/首帧/成片");
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "上传产品参考图失败");
+  } finally {
+    uploadingProdImg.value = false;
+  }
+}
+
+function onPickProductImage(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) uploadProductImageFile(file);
+  input.value = "";
+}
+
+function onDropProductImage(e: DragEvent) {
+  isDraggingImg.value = false;
+  const file = e.dataTransfer?.files?.[0];
+  if (file) uploadProductImageFile(file);
+}
 
 const form = reactive({
   reference_asset_id: null as number | null,
@@ -366,8 +523,9 @@ async function runStage2() {
       if (node.id === "keyframe_prompt") {
         extra.badge = `已生成 ${res.keyframes.length} 组首帧`;
         extra.summary = res.completely_different
-          ? "已生成「完全不同」换主体 + 5 维差异首帧提示词"
-          : "已生成多维差异化首帧分镜提示词";
+          ? "已生成「完全不同」换主体 + 5 维差异首帧图"
+          : "已生成多维差异化首帧分镜图";
+        extra.previewImages = res.keyframes.map((k: any) => k.image_url).filter(Boolean);
         extra.extraLines = res.keyframes.slice(0, 3).map((k: any) => `${k.shot_title}：${k.background}`);
       } else if (node.id === "final_video") {
         extra.badge = "第 2 阶段已完成";
@@ -699,5 +857,131 @@ onMounted(loadAssets);
   font-size: 11px;
   color: #d1d5db;
   line-height: 1.5;
+}
+.wf-kf-thumbs {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.wf-kf-thumb {
+  width: 72px;
+  height: 112px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid #3f3f46;
+}
+.kf-panel-img {
+  width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  background: #0f0f0f;
+  border-radius: 6px;
+  margin: 6px 0;
+  border: 1px solid #3f3f46;
+}
+.prod-dropzone {
+  margin-bottom: 8px;
+  border: 1px dashed #52525b;
+  border-radius: 8px;
+  background: #141416;
+  padding: 10px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.prod-dropzone:hover,
+.prod-dropzone.dragging {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.08);
+}
+.dropzone-placeholder {
+  text-align: center;
+  font-size: 12px;
+  color: #d4d4d8;
+  line-height: 1.5;
+}
+.dropzone-icon {
+  font-size: 20px;
+  margin-bottom: 2px;
+}
+.dropzone-hint {
+  font-size: 11px;
+  color: #9ca3af;
+  margin-top: 2px;
+}
+.dropzone-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.dropzone-img {
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid #3f3f46;
+}
+.dropzone-preview-meta {
+  flex: 1;
+  min-width: 0;
+}
+.dropzone-name {
+  font-size: 12px;
+  color: #f3f4f6;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hover-opt-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.hover-opt-dur {
+  font-size: 11px;
+  color: #94a3b8;
+}
+</style>
+
+<style>
+.hover-preview-card {
+  position: fixed;
+  width: 260px;
+  background: #18181b;
+  border: 1px solid #3f3f46;
+  border-radius: 10px;
+  padding: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  z-index: 9999;
+  color: #f3f4f6;
+}
+.hover-preview-title {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 4px;
+  word-break: break-all;
+}
+.hover-preview-meta {
+  font-size: 11px;
+  color: #a1a1aa;
+  margin-bottom: 6px;
+}
+.hover-preview-video {
+  width: 100%;
+  max-height: 210px;
+  background: #000;
+  border-radius: 6px;
+}
+.hover-preview-loading {
+  height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: #9ca3af;
+  background: #09090b;
+  border-radius: 6px;
 }
 </style>

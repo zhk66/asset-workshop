@@ -58,13 +58,14 @@ async def api_extract_bgm_from_mp4(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="源视频不存在")
 
     try:
+        mood_tag = f"{(payload.mood or '提取BGM').strip()} [asset:{asset.id}]"
         track = await extract_bgm_from_asset(
             db=db,
             user=current_user,
             source_asset=asset,
             title=payload.title,
             video_type=payload.video_type,
-            mood=payload.mood,
+            mood=mood_tag,
         )
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc

@@ -41,13 +41,14 @@ class UserUpdateRequest(BaseModel):
 
 class UploadUrlRequest(BaseModel):
     filename: str
-    asset_type: Literal["external_viral", "raw_clip", "avatar_base", "finished"] = "raw_clip"
+    asset_type: Literal["external_viral", "raw_clip", "avatar_base", "finished", "product_image", "bgm"] = "raw_clip"
     content_type: str = "video/mp4"
 
 
 class UploadUrlResponse(BaseModel):
     object_key: str
     upload_url: str
+    preview_url: str | None = None
     expires_in: int = 1800
 
 
@@ -83,6 +84,7 @@ class AssetOut(BaseModel):
     max_concurrent_claims: int
     usage_count: int
     active_claims: int = 0
+    tags: dict = Field(default_factory=dict)
     first_launched_at: datetime | None
     offlined_at: datetime | None
     created_at: datetime
@@ -123,6 +125,15 @@ class TaskCreateRequest(BaseModel):
 
 class TaskSubmitOutputRequest(BaseModel):
     output_asset_id: int
+
+
+class TaskUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+    priority_stars: int | None = Field(default=None, ge=1, le=5)
+    production_mode: Literal["remix", "generate"] | None = None
+    task_mode: Literal["assigned", "open"] | None = None
+    assigned_to: int | None = None
 
 
 class TaskOut(BaseModel):

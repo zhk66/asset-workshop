@@ -32,11 +32,14 @@ class Settings(BaseSettings):
     s3_region: str = "us-east-1"
 
     llm_provider: str = "mock"
-    llm_api_base: str = ""
+    llm_api_base: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     llm_api_key: str = ""
     llm_model: str = "qwen-plus"
-    vision_model: str = "qwen-vl-plus"
+    vision_model: str = "qwen3-vl-plus"
+    image_model: str = "z-image-turbo"
     tts_provider: str = "mock"
+    tts_model: str = "qwen3-tts-flash"
+    tts_voice: str = "Cherry"
     lipsync_provider: str = "mock"
 
     tencent_ads_client_id: str = ""

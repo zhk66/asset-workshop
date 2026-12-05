@@ -1,3 +1,5 @@
+from urllib.parse import quote
+
 import boto3
 from botocore.client import Config
 from botocore.exceptions import ClientError
@@ -55,10 +57,18 @@ class ObjectStorage:
         self,
         object_key: str,
         expires_in: int = 3600,
+        download_filename: str | None = None,
     ) -> str:
+        params: dict = {
+            "Bucket": self.bucket,
+            "Key": object_key,
+        }
+        if download_filename:
+            encoded = quote(download_filename)
+            params["ResponseContentDisposition"] = f"attachment; filename*=UTF-8''{encoded}"
         return self._public.generate_presigned_url(
             "get_object",
-            Params={"Bucket": self.bucket, "Key": object_key},
+            Params=params,
             ExpiresIn=expires_in,
         )
 
@@ -77,6 +87,23 @@ class ObjectStorage:
 
     def download_to_file(self, object_key: str, local_path: str) -> None:
         self._internal.download_file(self.bucket, object_key, local_path)
+
+    def object_exists(self, object_key: str) -> bool:
+        try:
+            self._internal.head_object(Bucket=self.bucket, Key=object_key)
+            return True
+        except ClientError:
+            return False
+
+    def get_bytes_if_exists(self, object_key: str, max_bytes: int = 80 * 1024 * 1024) -> bytes | None:
+        try:
+            head = self._internal.head_object(Bucket=self.bucket, Key=object_key)
+            if int(head.get("ContentLength") or 0) > max_bytes:
+                return None
+            obj = self._internal.get_object(Bucket=self.bucket, Key=object_key)
+            return obj["Body"].read()
+        except ClientError:
+            return None
 
     def upload_file(
         self,

@@ -4,12 +4,14 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.storage import storage
 from app.models.asset import Asset
 from app.models.auth import User
 from app.models.task import Task
 from app.services.analyzer import analyze_otc12_semantic
 from app.services.batch_engine import create_and_run_batch
 from app.services.compliance_guardrails import load_guardrails_summary_for_prompt
+from app.services.llm_client import chat_json, generate_keyframe_image_png, is_live_llm_enabled
 from app.services.remix_preflight import (
     ClipCandidate,
     DIFF_DIMENSION_CATALOG,
@@ -89,6 +91,32 @@ async def build_stage1_workflow_plan(
         f"05 福利收口（01:45–02:05）：今天给大家准备了专属体验机制，点击下方链接即可查看详情。\n"
         f"【自动注入合规红线】\n{guardrail_text}{custom_note}"
     )
+
+    llm_model_used = "mock:workflow-template"
+    llm_usage: dict = {}
+    if is_live_llm_enabled():
+        sys_wf = (
+            "你是大健康与电商短视频爆款复刻总导演。请严格只返回 JSON 对象（不要多余说明）："
+            '{"reverse_prompt": "对原片节奏/景别/转化逻辑的反推提示词(180-300字)", '
+            '"rewritten_script": "严格遵守合规红线的差异化分镜口播脚本(350-550字，明确标出时间段与画面差异要求)"}'
+        )
+        usr_wf = (
+            f"参考视频：《{reference_asset.title}》，原片 OTC12 语义流：{station_flow}\n"
+            f"原片片段：\n" + "\n".join(station_summary_lines) + "\n"
+            f"目标产品：{prod_label}；制作模式：{production_mode}；"
+            f"差异策略：{diff_strategy}\n"
+            f"必改视觉元素：{'；'.join(diff_dims)}\n"
+            f"严格规避以下腾讯广告拒审红线（绝对不能出现医疗根治、病程年限、虚构新闻等词）：\n{guardrail_text}\n"
+            f"{custom_note}"
+        )
+        live_wf, meta = await chat_json(sys_wf, usr_wf, temperature=0.4, max_tokens=2000)
+        if isinstance(live_wf, dict):
+            if live_wf.get("reverse_prompt"):
+                reverse_prompt = str(live_wf["reverse_prompt"]).strip()
+            if live_wf.get("rewritten_script"):
+                rewritten_script = str(live_wf["rewritten_script"]).strip()
+            llm_model_used = f"dashscope:{meta.get('model', 'qwen-plus')}"
+            llm_usage = meta
 
     workflow_id = f"wf_{uuid.uuid4().hex[:10]}"
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -200,6 +228,8 @@ async def build_stage1_workflow_plan(
         "completely_different": completely_different,
         "product_name": prod_label,
         "variant_count": variant_count,
+        "llm_model_used": llm_model_used,
+        "llm_usage": llm_usage,
         "estimated_stage1_cost": "0 算力（仅文本与结构方案，确认后才消耗媒体生成资源）",
         "confirmation_card": {
             "stage": 1,
@@ -244,12 +274,28 @@ async def execute_stage2_workflow(
     risk_scan = await run_two_layer_risk_rewrite(db, user.team_id, rewritten_script)
     guardrails = await load_guardrails_summary_for_prompt(db, user.team_id, top_n=5)
 
-    # Generate Stage 2 keyframe visual specs (preserving product visual anchor + diff mode)
+    # Generate Stage 2 keyframe visual specs (+ real 9:16 PNG images via DashScope z-image-turbo when live!)
     keyframes: list[dict] = []
     for idx in range(1, variant_count + 1):
         subj = DIFF_DIMENSION_CATALOG["subject"]["variants"][(idx - 1) % len(DIFF_DIMENSION_CATALOG["subject"]["variants"])]
         bg = DIFF_DIMENSION_CATALOG["background"]["variants"][(idx - 1) % len(DIFF_DIMENSION_CATALOG["background"]["variants"])]
         cloth = DIFF_DIMENSION_CATALOG["clothing"]["variants"][(idx - 1) % len(DIFF_DIMENSION_CATALOG["clothing"]["variants"])]
+        kf_prompt = (
+            f"9:16 竖屏高清实拍首帧，产品【{prod_label}】与参考图包装外观保持 100% 一致；"
+            f"{'【完全不同模式】' + subj + '；' if completely_different else ''}"
+            f"场景：{bg}；穿搭：{cloth}；柔和自然光、景深层次分明、无任何违规夸大字幕。"
+        )
+        image_url = None
+        image_object_key = None
+        image_model = "mock:prompt_only"
+        # Cap live image generation to first 3 variants per Stage-2 click for fast latency & controlled cost
+        if is_live_llm_enabled() and idx <= 3:
+            png_bytes, img_meta = await generate_keyframe_image_png(kf_prompt, size="720*1280")
+            if png_bytes:
+                image_object_key = f"team_{user.team_id}/keyframes/wf_kf_{uuid.uuid4().hex[:10]}.png"
+                storage.put_bytes(image_object_key, png_bytes, content_type="image/png")
+                image_url = storage.generate_preview_url(image_object_key)
+                image_model = f"dashscope:{img_meta.get('model', 'z-image-turbo')}"
         keyframes.append(
             {
                 "variant_index": idx,
@@ -257,11 +303,10 @@ async def execute_stage2_workflow(
                 "subject": subj if completely_different else "保留亲和生活化出镜人物，微调景别与角度",
                 "background": bg,
                 "clothing": cloth,
-                "keyframe_prompt": (
-                    f"9:16 竖屏高清实拍首帧，产品【{prod_label}】与参考图包装外观保持 100% 一致；"
-                    f"{'【完全不同模式】' + subj + '；' if completely_different else ''}"
-                    f"场景：{bg}；穿搭：{cloth}；柔和自然光、景深层次分明、无任何违规夸大字幕。"
-                ),
+                "keyframe_prompt": kf_prompt,
+                "image_object_key": image_object_key,
+                "image_url": image_url,
+                "image_model": image_model,
             }
         )
 

@@ -72,8 +72,14 @@
 
         <div v-if="audioResult" class="audio-result">
           <el-divider content-position="left">
-            母音轨 &amp; SRT 字幕切段就绪（总长 {{ audioResult.total_duration_sec }}s · {{ audioResult.duration_within_guard ? "符合 100s–180s 规范" : "时长越界警告" }}）
+            母音轨 &amp; SRT 字幕切段就绪（总长 {{ audioResult.total_duration_sec }}s · {{ audioResult.tts_provider_used || "TTS" }} · {{ audioResult.duration_within_guard ? "符合 100s–180s 规范" : "时长越界警告" }}）
           </el-divider>
+          <div v-if="currentScript.tts_audio_url" class="audio-player-bar">
+            <audio :src="currentScript.tts_audio_url" controls style="flex: 1; height: 36px" />
+            <a v-if="currentScript.subtitle_srt_url" :href="currentScript.subtitle_srt_url" target="_blank" rel="noopener">
+              下载 SRT 字幕
+            </a>
+          </div>
           <el-table :data="audioResult.audio_segments" size="small">
             <el-table-column prop="slot" label="槽位" width="70" />
             <el-table-column label="时间区间" width="130">
@@ -294,5 +300,16 @@ onMounted(async () => {
 }
 .audio-result {
   margin-top: 14px;
+}
+.audio-player-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  font-size: 12px;
 }
 </style>

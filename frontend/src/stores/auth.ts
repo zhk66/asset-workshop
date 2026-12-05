@@ -30,9 +30,8 @@ export const useAuthStore = defineStore("auth", () => {
   const role = computed<RoleType | null>(() => user.value?.role ?? null);
 
   function homePathForRole(r?: RoleType | null): string {
-    if (r === "admin") return "/admin";
-    if (r === "operator") return "/operator";
-    return "/editor";
+    if (r === "admin" || r === "operator") return "/operator?tab=ads";
+    return "/editor?tab=open_pool";
   }
 
   async function login(username: string, password: string): Promise<UserInfo> {

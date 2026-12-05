@@ -27,7 +27,22 @@ export async function apiRequest<T>(
     let detail = `请求失败 (${res.status})`;
     try {
       const data = await res.json();
-      if (data?.detail) detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+      if (typeof data?.detail === "string") {
+        detail = data.detail;
+      } else if (Array.isArray(data?.detail) && data.detail.length > 0) {
+        const first = data.detail[0];
+        const field = Array.isArray(first?.loc) ? first.loc[first.loc.length - 1] : "";
+        const fieldMap: Record<string, string> = {
+          title: "标题",
+          product_name: "所属产品",
+          asset_id: "关联视频",
+          candidate_asset_ids: "候选片段",
+        };
+        const label = fieldMap[String(field)] || String(field);
+        detail = label ? `请检查「${label}」：${first?.msg || "填写不规范"}` : (first?.msg || detail);
+      } else if (data?.detail) {
+        detail = JSON.stringify(data.detail);
+      }
     } catch {
       // ignore json parse error
     }
@@ -39,5 +54,12 @@ export async function apiRequest<T>(
     throw { status: res.status, detail } as ApiError;
   }
 
-  return (await res.json()) as T;
+  if (res.status === 204 || res.status === 205) {
+    return undefined as T;
+  }
+  const text = await res.text();
+  if (!text) {
+    return undefined as T;
+  }
+  return JSON.parse(text) as T;
 }

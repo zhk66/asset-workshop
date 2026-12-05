@@ -55,7 +55,9 @@ async def claim_task_with_idempotent_lock(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"任务当前状态为 {task.status}，无法领取",
             )
-        if task.assigned_to is not None and task.assigned_to != user.id:
+        # Only private 'assigned' tasks are restricted to a single assignee;
+        # 'open' pool tasks allow up to `asset.max_concurrent_claims` (default 2) editors concurrently!
+        if task.task_mode == "assigned" and task.assigned_to is not None and task.assigned_to != user.id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="该任务已被其他成员领取或指派",
@@ -101,7 +103,8 @@ async def claim_task_with_idempotent_lock(
             status="active",
         )
         db.add(claim)
-        task.assigned_to = user.id
+        if task.task_mode == "assigned" or task.assigned_to is None:
+            task.assigned_to = user.id
         task.status = "in_progress"
         await db.commit()
         await db.refresh(task)
@@ -125,14 +128,29 @@ async def release_task_claim(
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
 
-    if user.role != "admin" and task.assigned_to != user.id:
+    # Find active claims on this task (supports multiple editors claiming the same open-pool task)
+    all_active_res = await db.execute(
+        select(AssetClaim).where(
+            AssetClaim.task_id == task.id,
+            AssetClaim.status == "active",
+        )
+    )
+    all_active = list(all_active_res.scalars().all())
+    my_active = [c for c in all_active if c.user_id == user.id]
+
+    if user.role != "admin" and not my_active and task.assigned_to != user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="只能释放或提交自己的任务")
 
-    if task.status != "in_progress":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"仅进行中的任务可释放或提交，当前状态：{task.status}",
-        )
+    if not my_active:
+        if user.role == "admin" and all_active:
+            target_claims = all_active
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"当前没有进行中的领单记录可释放或提交（任务状态：{task.status}）",
+            )
+    else:
+        target_claims = my_active
 
     if output_asset_id is not None:
         out_res = await db.execute(
@@ -142,29 +160,31 @@ async def release_task_claim(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提交的成片素材不存在")
         task.output_asset_id = output_asset_id
 
-    claims_res = await db.execute(
-        select(AssetClaim).where(
-            AssetClaim.task_id == task.id,
-            AssetClaim.status == "active",
-        )
-    )
     now = datetime.now(timezone.utc)
-    for claim in claims_res.scalars().all():
+    target_ids = {c.id for c in target_claims}
+    for claim in target_claims:
         claim.status = "completed" if complete else "released"
         claim.released_at = now
 
+    remaining_active = [c for c in all_active if c.id not in target_ids]
+
     if complete:
-        task.status = "submitted"
         asset_res = await db.execute(
             select(Asset).where(Asset.id == task.asset_id).with_for_update()
         )
         asset = asset_res.scalar_one_or_none()
         if asset is not None:
             asset.usage_count += 1
+        task.status = "in_progress" if remaining_active else "submitted"
     else:
-        task.status = "open"
-        if task.task_mode == "open":
-            task.assigned_to = None
+        if remaining_active:
+            task.status = "in_progress"
+            if task.task_mode == "open":
+                task.assigned_to = remaining_active[0].user_id
+        else:
+            task.status = "open"
+            if task.task_mode == "open":
+                task.assigned_to = None
 
     await db.commit()
     await db.refresh(task)

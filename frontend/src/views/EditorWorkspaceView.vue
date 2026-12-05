@@ -9,7 +9,7 @@
       style="margin-bottom: 16px"
     />
 
-    <el-tabs v-model="tab" type="border-card" @tab-change="onTabChange">
+    <el-tabs v-model="tab" class="sidebar-driven-tabs" @tab-change="onTabChange">
       <el-tab-pane label="开放任务大厅（抢单 · 星级高置顶）" name="open_pool">
         <el-table :data="tasks" stripe>
           <el-table-column label="紧急度" width="115">
@@ -35,12 +35,14 @@
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="250">
+          <el-table-column label="操作" width="350">
             <template #default="{ row }">
               <el-button link type="primary" @click="previewAsset(row.asset_id)">看目标片</el-button>
               <el-button v-if="row.generated_prompts?.length" link type="warning" @click="openTaskPrompts(row)">
                 提示词({{ row.generated_prompts.length }})
               </el-button>
+              <el-button link type="info" @click="openEditTask(row)">修改</el-button>
+              <el-button link type="danger" @click="handleDeleteTask(row)">删除</el-button>
               <el-button
                 size="small"
                 type="primary"
@@ -88,40 +90,108 @@
         </el-table>
       </el-tab-pane>
 
+      <el-tab-pane label="爆款拆解 & 自主混剪台" name="breakdown">
+        <ViralBreakdownTab
+          ref="editorBreakdownRef"
+          :focus-asset-id="focusAssetId"
+          @asset-saved="loadAssets"
+        />
+      </el-tab-pane>
+
       <el-tab-pane label="爆款复刻 & 提示词批量生成" name="replicate">
         <EditorReplicationTab />
       </el-tab-pane>
 
-      <el-tab-pane label="素材整理 & 自主上传/截片段" name="my_assets">
+      <el-tab-pane label="素材整理 & 伴随 BGM" name="my_assets">
         <div class="toolbar">
           <el-input v-model="assetKeyword" placeholder="搜索素材标题" style="width: 240px" clearable @change="loadAssets" />
           <el-button type="primary" @click="uploadDialog = true">自主上传片段 / 成片</el-button>
         </div>
 
-        <el-table :data="assets" stripe>
-          <el-table-column prop="id" label="ID" width="65" />
-          <el-table-column prop="title" label="素材标题" min-width="190" />
-          <el-table-column prop="asset_type" label="类型" width="120" />
-          <el-table-column prop="slot_hint" label="槽位" width="75" />
-          <el-table-column prop="duration_sec" label="时长(s)" width="85" />
-          <el-table-column label="操作" width="240">
+        <el-table :data="assets" stripe row-key="id" @expand-change="onEditorAssetExpand">
+          <el-table-column type="expand" width="44">
+            <template #default="{ row }">
+              <div class="bgm-expand-box">
+                <div class="bgm-expand-head">
+                  <span><strong>关联 BGM / 分离音频</strong></span>
+                  <el-button size="small" type="primary" plain @click="openBgmModal(row)">从本视频提取 BGM</el-button>
+                </div>
+                <div v-if="editorBgmLoading[row.id]" class="bgm-expand-empty">正在加载对应 BGM...</div>
+                <div v-else-if="editorBgmsMap[row.id]?.length" class="bgm-expand-list">
+                  <div v-for="b in editorBgmsMap[row.id]" :key="b.id" class="bgm-expand-item">
+                    <div>
+                      <strong>{{ b.title }}</strong>
+                      <el-tag size="small" effect="plain" style="margin-left: 6px">{{ b.video_type }}</el-tag>
+                    </div>
+                    <div class="bgm-item-actions">
+                      <audio v-if="b.preview_url" :src="b.preview_url" controls style="height: 30px; width: 240px" />
+                      <a v-if="b.download_url" :href="b.download_url" download class="dl-link">本地下载</a>
+                    </div>
+                  </div>
+                </div>
+                <div v-else class="bgm-expand-empty">暂无伴随 BGM，点击右上角即可提取或从拆解分镜保存</div>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column prop="id" label="ID" width="60" />
+          <el-table-column label="素材标题" min-width="180">
+            <template #default="{ row }">
+              <span>{{ row.title }}</span>
+              <el-tag v-if="row.status === 'pending_delete'" size="small" type="warning" style="margin-left: 6px">
+                待主管审批删除
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="product_name" label="所属产品" width="115" show-overflow-tooltip />
+          <el-table-column prop="asset_type" label="类型" width="105" />
+          <el-table-column prop="slot_hint" label="槽位" width="65" />
+          <el-table-column label="时长" width="70">
+            <template #default="{ row }">{{ row.duration_sec ? `${row.duration_sec}s` : "-" }}</template>
+          </el-table-column>
+          <el-table-column label="操作" width="320">
             <template #default="{ row }">
               <el-button link type="primary" @click="previewAsset(row.id)">预览</el-button>
+              <el-button link type="warning" @click="runEditorBreakdown(row)">AI拆解</el-button>
               <el-button link type="info" @click="openClipModal(row)">截片段</el-button>
               <el-button link type="success" @click="openBgmModal(row)">抽BGM</el-button>
+              <el-button
+                link
+                type="danger"
+                :disabled="row.status === 'pending_delete' && auth.role !== 'admin'"
+                @click="handleEditorDeleteAsset(row)"
+              >
+                {{ auth.role === "admin" ? "删除" : row.status === "pending_delete" ? "审批中" : "删除" }}
+              </el-button>
             </template>
           </el-table-column>
         </el-table>
-      </el-tab-pane>
-
-      <el-tab-pane label="自主混剪制作台（无需抢单）" name="self_produce">
-        <BatchProductionTab />
       </el-tab-pane>
 
       <el-tab-pane label="Agent 工作流画布" name="workflow_canvas">
         <WorkflowCanvasTab />
       </el-tab-pane>
     </el-tabs>
+
+    <!-- 任务修改弹窗（任务大厅直接修改标题/星级/模式/要求） -->
+    <el-dialog v-model="editTaskDialog" title="修改任务信息" width="480px">
+      <el-form :model="editTaskForm" label-width="90px" size="small">
+        <el-form-item label="任务标题"><el-input v-model="editTaskForm.title" /></el-form-item>
+        <el-form-item label="紧急星级">
+          <el-rate v-model="editTaskForm.priority_stars" show-text :texts="['1星', '2星', '3星', '4星', '5星特急']" />
+        </el-form-item>
+        <el-form-item label="制作模式">
+          <el-radio-group v-model="editTaskForm.production_mode">
+            <el-radio-button value="remix">混剪</el-radio-button>
+            <el-radio-button value="generate">AI 生成</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="制作要求"><el-input v-model="editTaskForm.description" type="textarea" :rows="3" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editTaskDialog = false">取消</el-button>
+        <el-button type="primary" :loading="savingTaskEdit" @click="submitEditTask">保存修改</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 剪辑自主上传素材/成片弹窗 -->
     <el-dialog v-model="uploadDialog" title="自主上传素材或成片（直传 MinIO）" width="460px">
@@ -223,15 +293,162 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
-import { ElMessage } from "element-plus";
+import { computed, onMounted, reactive, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { apiRequest } from "../api/client";
-import BatchProductionTab from "../components/BatchProductionTab.vue";
+import { useAuthStore } from "../stores/auth";
 import EditorReplicationTab from "../components/EditorReplicationTab.vue";
+import ViralBreakdownTab from "../components/ViralBreakdownTab.vue";
 import WorkflowCanvasTab from "../components/WorkflowCanvasTab.vue";
 
-const tab = ref("open_pool");
+const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
+const canManageTasks = computed(() => auth.role === "admin" || auth.role === "operator");
+
+const tab = ref(String(route.query.tab || "open_pool"));
+const focusAssetId = ref<number | null>(null);
+const editorBreakdownRef = ref<InstanceType<typeof ViralBreakdownTab> | null>(null);
+const editorBgmsMap = reactive<Record<number, any[]>>({});
+const editorBgmLoading = reactive<Record<number, boolean>>({});
 const tasks = ref<any[]>([]);
+
+async function onEditorAssetExpand(row: any, expandedRows: any[]) {
+  if (!expandedRows.some((r) => r.id === row.id)) return;
+  editorBgmLoading[row.id] = true;
+  try {
+    editorBgmsMap[row.id] = await apiRequest<any[]>(`/assets/${row.id}/bgms`);
+  } finally {
+    editorBgmLoading[row.id] = false;
+  }
+}
+
+async function handleEditorDeleteAsset(row: any) {
+  try {
+    if (auth.role === "admin") {
+      await ElMessageBox.confirm(`确认永久删除素材「${row.title}」？`, "运营主管直接删除", {
+        type: "warning",
+        confirmButtonText: "确认删除",
+        cancelButtonText: "取消",
+      });
+      const res = await apiRequest<{ message: string }>(`/assets/${row.id}`, { method: "DELETE" });
+      ElMessage.success(res.message);
+      await loadAssets();
+    } else {
+      const { value } = await ElMessageBox.prompt(
+        `删除素材「${row.title}」需向运营主管发送审批消息，请填写删除原因：`,
+        "向运营主管申请删除",
+        {
+          confirmButtonText: "发送申请",
+          cancelButtonText: "取消",
+          inputPlaceholder: "如：片段重复 / 质量不达标",
+        }
+      );
+      const q = value ? `?reason=${encodeURIComponent(value)}` : "";
+      const res = await apiRequest<{ message: string }>(`/assets/${row.id}${q}`, { method: "DELETE" });
+      ElMessage.success(res.message);
+      await loadAssets();
+    }
+  } catch (err: any) {
+    if (err !== "cancel" && err !== "close") {
+      ElMessage.error(err?.detail || "操作失败");
+    }
+  }
+}
+const editTaskDialog = ref(false);
+const savingTaskEdit = ref(false);
+const editTaskForm = reactive({
+  id: 0,
+  title: "",
+  priority_stars: 3,
+  production_mode: "remix" as "remix" | "generate",
+  description: "",
+});
+
+watch(
+  () => route.query.tab,
+  async (val) => {
+    const next = String(val || "open_pool");
+    if (next !== tab.value) {
+      tab.value = next;
+      await onTabChange();
+    }
+  }
+);
+
+function openEditTask(row: any) {
+  if (!canManageTasks.value) {
+    ElMessage.warning("权限不足：仅运营主管和投放运营可修改任务");
+    return;
+  }
+  editTaskForm.id = row.id;
+  editTaskForm.title = row.title || "";
+  editTaskForm.priority_stars = row.priority_stars || 3;
+  editTaskForm.production_mode = row.production_mode === "generate" ? "generate" : "remix";
+  editTaskForm.description = row.description || "";
+  editTaskDialog.value = true;
+}
+
+async function handleDeleteTask(row: any) {
+  if (!canManageTasks.value) {
+    ElMessage.warning("权限不足：仅运营主管和投放运营可删除任务");
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(`确定删除任务「${row.title}」？删除后不可恢复。`, "删除任务", {
+      type: "warning",
+      confirmButtonText: "确认删除",
+      cancelButtonText: "取消",
+    });
+    await apiRequest(`/tasks/${row.id}`, { method: "DELETE" });
+    ElMessage.success("任务已删除");
+    await loadTasks();
+  } catch (err: any) {
+    if (err !== "cancel") {
+      ElMessage.error(err?.detail || "删除任务失败");
+    }
+  }
+}
+
+async function runEditorBreakdown(asset: any) {
+  try {
+    const res = await apiRequest<any>(`/analyses/${asset.id}/run`, { method: "POST" });
+    ElMessage.success(res.reused_from_cache ? "命中知识库缓存（0 算力复用）" : "爆款拆解完成并已入库");
+    focusAssetId.value = asset.id;
+    router.push("/editor?tab=breakdown");
+    tab.value = "breakdown";
+    await editorBreakdownRef.value?.reload();
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "拆解失败");
+  }
+}
+
+async function submitEditTask() {
+  if (!editTaskForm.title.trim()) {
+    ElMessage.warning("请填写任务标题");
+    return;
+  }
+  savingTaskEdit.value = true;
+  try {
+    await apiRequest(`/tasks/${editTaskForm.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        title: editTaskForm.title,
+        priority_stars: editTaskForm.priority_stars,
+        production_mode: editTaskForm.production_mode,
+        description: editTaskForm.description,
+      }),
+    });
+    ElMessage.success("任务修改已保存");
+    editTaskDialog.value = false;
+    await loadTasks();
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "修改任务失败");
+  } finally {
+    savingTaskEdit.value = false;
+  }
+}
 const assets = ref<any[]>([]);
 const assetKeyword = ref("");
 const previewDialog = ref(false);
@@ -283,6 +500,8 @@ async function onTabChange() {
     await loadTasks();
   } else if (tab.value === "my_assets") {
     await loadAssets();
+  } else if (tab.value === "breakdown") {
+    await editorBreakdownRef.value?.reload();
   }
 }
 
@@ -466,7 +685,9 @@ async function previewAsset(assetId: number) {
   previewDialog.value = true;
 }
 
-onMounted(loadTasks);
+onMounted(async () => {
+  await onTabChange();
+});
 </script>
 
 <style scoped>
@@ -474,5 +695,51 @@ onMounted(loadTasks);
   display: flex;
   justify-content: space-between;
   margin-bottom: 14px;
+}
+.sidebar-driven-tabs :deep(> .el-tabs__header) {
+  display: none;
+}
+.bgm-expand-box {
+  padding: 10px 18px;
+  background: #f8fafc;
+  border-radius: 6px;
+}
+.bgm-expand-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: #334155;
+}
+.bgm-expand-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bgm-expand-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 10px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.bgm-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.bgm-expand-empty {
+  font-size: 12px;
+  color: #94a3b8;
+  padding: 6px 0;
+}
+.dl-link {
+  color: #2563eb;
+  text-decoration: none;
+  font-size: 12px;
 }
 </style>

@@ -1,5 +1,5 @@
 <template>
-  <el-tabs v-model="activeTab" type="border-card">
+  <el-tabs v-model="activeTab" class="sidebar-driven-tabs">
     <el-tab-pane label="素材库 & 在线预览" name="assets">
       <div class="toolbar">
         <el-input v-model="keyword" placeholder="搜索素材标题" style="width: 240px" clearable @change="loadAssets" />
@@ -9,21 +9,68 @@
         </div>
       </div>
 
-      <el-table :data="assets" stripe>
-        <el-table-column prop="id" label="ID" width="65" />
-        <el-table-column prop="title" label="素材标题" min-width="170" />
-        <el-table-column prop="product_name" label="所属产品" width="115" show-overflow-tooltip />
-        <el-table-column prop="asset_type" label="类型" width="115" />
-        <el-table-column prop="category" label="品类" width="85" />
-        <el-table-column prop="slot_hint" label="槽位" width="65" />
-        <el-table-column label="并发锁占用" width="110">
+      <!-- AI 拆解实时进度条 -->
+      <div v-if="aiProgress.active" class="ai-progress-banner">
+        <div class="ai-progress-top">
+          <span>{{ aiProgress.label }}</span>
+          <span>{{ aiProgress.percent }}%</span>
+        </div>
+        <el-progress :percentage="aiProgress.percent" :stroke-width="10" striped striped-flow />
+      </div>
+
+      <el-table :data="assets" stripe row-key="id" @expand-change="onAssetExpand">
+        <!-- 折叠三角：展开显示该素材对应的伴随 BGM（试听 + 本地下载） -->
+        <el-table-column type="expand" width="44">
+          <template #default="{ row }">
+            <div class="bgm-expand-box">
+              <div class="bgm-expand-head">
+                <span><strong>关联 BGM / 分离音频</strong>（来自本视频提取或分镜拆离）</span>
+                <el-button size="small" type="primary" plain @click="openBgmExtractModal(row)">
+                  从本视频提取新 BGM
+                </el-button>
+              </div>
+              <div v-if="assetBgmLoading[row.id]" class="bgm-expand-empty">正在加载对应 BGM...</div>
+              <div v-else-if="assetBgmsMap[row.id]?.length" class="bgm-expand-list">
+                <div v-for="b in assetBgmsMap[row.id]" :key="b.id" class="bgm-expand-item">
+                  <div class="bgm-item-info">
+                    <strong>{{ b.title }}</strong>
+                    <el-tag size="small" effect="plain" style="margin-left: 6px">{{ b.video_type }}</el-tag>
+                    <span v-if="b.duration_sec" style="font-size: 12px; color: #64748b; margin-left: 6px">{{ b.duration_sec }}s</span>
+                  </div>
+                  <div class="bgm-item-actions">
+                    <audio v-if="b.preview_url" :src="b.preview_url" controls style="height: 30px; width: 240px" />
+                    <a v-if="b.download_url" :href="b.download_url" download class="dl-link">本地下载</a>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="bgm-expand-empty">
+                该素材暂未提取伴随 BGM，点击右上角「从本视频提取新 BGM」或在爆款拆解分镜中保存即可关联显示
+              </div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column prop="id" label="ID" width="60" />
+        <el-table-column label="素材标题" min-width="175">
+          <template #default="{ row }">
+            <span>{{ row.title }}</span>
+            <el-tag v-if="row.status === 'pending_delete'" size="small" type="warning" style="margin-left: 6px">
+              待主管审批删除
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="product_name" label="所属产品" width="120" show-overflow-tooltip />
+        <el-table-column prop="asset_type" label="类型" width="105" />
+        <el-table-column label="时长" width="68">
+          <template #default="{ row }">{{ row.duration_sec ? `${row.duration_sec}s` : "-" }}</template>
+        </el-table-column>
+        <el-table-column prop="slot_hint" label="槽位" width="60" />
+        <el-table-column label="并发锁占用" width="95">
           <template #default="{ row }">
             <el-tag :type="row.active_claims >= row.max_concurrent_claims ? 'danger' : 'info'" size="small">
               {{ row.active_claims }} / {{ row.max_concurrent_claims }} 人
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="usage_count" label="使用次" width="75" />
         <el-table-column label="操作" width="380">
           <template #default="{ row }">
             <el-button link type="primary" @click="previewAsset(row.id)">预览</el-button>
@@ -31,39 +78,72 @@
             <el-button link type="info" @click="openClipModal(row)">截片段</el-button>
             <el-button link type="primary" @click="openBgmExtractModal(row)">抽BGM</el-button>
             <el-button link type="success" @click="openTaskModal(row)">派单</el-button>
+            <el-button
+              link
+              type="danger"
+              :disabled="row.status === 'pending_delete' && auth.role !== 'admin'"
+              @click="handleDeleteAsset(row)"
+            >
+              {{ auth.role === "admin" ? "删除" : row.status === "pending_delete" ? "审批中" : "删除" }}
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
     </el-tab-pane>
 
-    <el-tab-pane label="爆款拆解 & 知识库" name="breakdown">
-      <ViralBreakdownTab ref="breakdownRef" :focus-asset-id="focusAssetId" />
+    <el-tab-pane label="爆款拆解 & 并发混剪台" name="breakdown">
+      <ViralBreakdownTab
+        ref="breakdownRef"
+        :focus-asset-id="focusAssetId"
+        @asset-saved="loadAssets"
+      />
+    </el-tab-pane>
+
+    <el-tab-pane label="任务大厅（查看 / 修改派单）" name="tasks_manage">
+      <div class="toolbar">
+        <span style="font-size: 13px; color: #475569">按星级置顶展示团队全部任务，可随时修改标题、星级与制作模式</span>
+        <div style="display: flex; gap: 8px">
+          <el-button @click="loadAllTasks">刷新任务列表</el-button>
+          <el-button type="warning" @click="openDirectTaskModal">发布复刻任务</el-button>
+        </div>
+      </div>
+      <el-table :data="allTasks" stripe>
+        <el-table-column label="紧急度" width="115">
+          <template #default="{ row }">
+            <el-tag :type="row.priority_stars >= 5 ? 'danger' : row.priority_stars >= 4 ? 'warning' : 'info'" size="small">
+              {{ "★".repeat(row.priority_stars || 3) }} ({{ row.priority_stars || 3 }}星)
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="模式" width="80">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.production_mode === 'generate' ? 'primary' : 'success'">
+              {{ row.production_mode === "generate" ? "AI生成" : "混剪" }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="title" label="任务标题" min-width="190" />
+        <el-table-column prop="asset_title" label="复刻目标视频" min-width="150" show-overflow-tooltip />
+        <el-table-column label="并发锁占用" width="105">
+          <template #default="{ row }">{{ row.active_asset_claims }} / {{ row.max_asset_claims }} 人</template>
+        </el-table-column>
+        <el-table-column prop="status" label="状态" width="95" />
+        <el-table-column label="操作" width="210">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="previewAsset(row.asset_id)">看目标片</el-button>
+            <el-button link type="warning" @click="openOpEditTask(row)">修改</el-button>
+            <el-button link type="danger" @click="handleOpDeleteTask(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
     </el-tab-pane>
 
     <el-tab-pane label="Prompt 脚本 & 违禁词风控台" name="scripts">
       <ScriptRiskStudioTab :frameworks="frameworks" />
     </el-tab-pane>
 
-    <el-tab-pane label="并发批产 & 失败重跑台" name="batches">
-      <BatchProductionTab />
-    </el-tab-pane>
-
     <el-tab-pane label="Agent 工作流画布" name="workflow_canvas">
       <WorkflowCanvasTab />
-    </el-tab-pane>
-
-    <el-tab-pane label="A–G 八套参考框架" name="frameworks">
-      <el-table :data="frameworks" stripe>
-        <el-table-column prop="category" label="品类" width="100" />
-        <el-table-column prop="name" label="框架名称" width="140" />
-        <el-table-column label="01 / A" width="110"><template #default="{ row }">{{ row.slots_definition["01"] }}</template></el-table-column>
-        <el-table-column label="02 / B" width="110"><template #default="{ row }">{{ row.slots_definition["02"] }}</template></el-table-column>
-        <el-table-column label="03 / C" width="110"><template #default="{ row }">{{ row.slots_definition["03"] }}</template></el-table-column>
-        <el-table-column label="04 / D" width="110"><template #default="{ row }">{{ row.slots_definition["04"] }}</template></el-table-column>
-        <el-table-column label="05 / E" width="110"><template #default="{ row }">{{ row.slots_definition["05"] }}</template></el-table-column>
-        <el-table-column label="06 / F" width="110"><template #default="{ row }">{{ row.slots_definition["06"] }}</template></el-table-column>
-        <el-table-column label="07 / G" width="110"><template #default="{ row }">{{ row.slots_definition["07"] }}</template></el-table-column>
-      </el-table>
     </el-tab-pane>
 
     <el-tab-pane label="腾讯广告实时拒审 & 消耗看板" name="ads">
@@ -192,26 +272,226 @@
   <el-dialog v-model="previewDialog" title="素材在线流式预览（无需下载）" width="640px" @closed="previewUrl = ''">
     <video v-if="previewUrl" :src="previewUrl" controls style="width: 100%; max-height: 460px; background: #000" />
   </el-dialog>
+
+  <!-- 运营修改任务弹窗 -->
+  <el-dialog v-model="opEditTaskDialog" title="修改任务信息" width="480px">
+    <el-form :model="opEditTaskForm" label-width="90px" size="small">
+      <el-form-item label="任务标题"><el-input v-model="opEditTaskForm.title" /></el-form-item>
+      <el-form-item label="紧急星级">
+        <el-rate v-model="opEditTaskForm.priority_stars" show-text :texts="['1星', '2星', '3星', '4星', '5星特急']" />
+      </el-form-item>
+      <el-form-item label="制作模式">
+        <el-radio-group v-model="opEditTaskForm.production_mode">
+          <el-radio-button value="remix">混剪</el-radio-button>
+          <el-radio-button value="generate">AI 生成</el-radio-button>
+        </el-radio-group>
+      </el-form-item>
+      <el-form-item label="派发方式">
+        <el-radio-group v-model="opEditTaskForm.task_mode">
+          <el-radio value="open">开放任务大厅</el-radio>
+          <el-radio value="assigned">指派指定剪辑</el-radio>
+        </el-radio-group>
+      </el-form-item>
+      <el-form-item v-if="opEditTaskForm.task_mode === 'assigned'" label="指派给">
+        <el-select v-model="opEditTaskForm.assigned_to" style="width: 100%">
+          <el-option v-for="e in editors" :key="e.id" :label="e.display_name" :value="e.id" />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="制作要求"><el-input v-model="opEditTaskForm.description" type="textarea" :rows="3" /></el-form-item>
+    </el-form>
+    <template #footer>
+      <el-button @click="opEditTaskDialog = false">取消</el-button>
+      <el-button type="primary" :loading="savingOpTask" @click="submitOpEditTask">保存修改</el-button>
+    </template>
+  </el-dialog>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
-import { ElMessage } from "element-plus";
+import { onMounted, reactive, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { apiRequest } from "../api/client";
-import type { UserInfo } from "../stores/auth";
+import { useAuthStore, type UserInfo } from "../stores/auth";
 import ViralBreakdownTab from "../components/ViralBreakdownTab.vue";
 import ScriptRiskStudioTab from "../components/ScriptRiskStudioTab.vue";
-import BatchProductionTab from "../components/BatchProductionTab.vue";
 import TencentAdsMonitorTab from "../components/TencentAdsMonitorTab.vue";
 import WorkflowCanvasTab from "../components/WorkflowCanvasTab.vue";
 
-const activeTab = ref("assets");
+const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
+const activeTab = ref(String(route.query.tab || "ads"));
 const keyword = ref("");
+const assetBgmsMap = reactive<Record<number, any[]>>({});
+const assetBgmLoading = reactive<Record<number, boolean>>({});
+
+watch(
+  () => route.query.tab,
+  (val) => {
+    activeTab.value = String(val || "ads");
+    if (activeTab.value === "tasks_manage") {
+      loadAllTasks();
+    } else if (activeTab.value === "assets") {
+      loadAssets();
+    } else if (activeTab.value === "breakdown") {
+      breakdownRef.value?.reload();
+    }
+  }
+);
+
+async function onAssetExpand(row: any, expandedRows: any[]) {
+  if (!expandedRows.some((r) => r.id === row.id)) return;
+  assetBgmLoading[row.id] = true;
+  try {
+    assetBgmsMap[row.id] = await apiRequest<any[]>(`/assets/${row.id}/bgms`);
+  } finally {
+    assetBgmLoading[row.id] = false;
+  }
+}
+
+async function handleDeleteAsset(row: any) {
+  try {
+    if (auth.role === "admin") {
+      await ElMessageBox.confirm(`确认永久删除素材「${row.title}」？`, "运营主管直接删除", {
+        type: "warning",
+        confirmButtonText: "确认删除",
+        cancelButtonText: "取消",
+      });
+      const res = await apiRequest<{ message: string }>(`/assets/${row.id}`, { method: "DELETE" });
+      ElMessage.success(res.message);
+      await loadAssets();
+    } else {
+      const { value } = await ElMessageBox.prompt(
+        `删除素材「${row.title}」需发送消息请示运营主管审批，请填写简短原因：`,
+        "向运营主管申请删除",
+        {
+          confirmButtonText: "发送删除申请",
+          cancelButtonText: "取消",
+          inputPlaceholder: "如：素材重复 / 分镜无用",
+        }
+      );
+      const q = value ? `?reason=${encodeURIComponent(value)}` : "";
+      const res = await apiRequest<{ message: string }>(`/assets/${row.id}${q}`, { method: "DELETE" });
+      ElMessage.success(res.message);
+      await loadAssets();
+    }
+  } catch (err: any) {
+    if (err !== "cancel" && err !== "close") {
+      ElMessage.error(err?.detail || "操作失败");
+    }
+  }
+}
+
 const assets = ref<any[]>([]);
+const allTasks = ref<any[]>([]);
 const frameworks = ref<any[]>([]);
 const editors = ref<UserInfo[]>([]);
 const focusAssetId = ref<number | null>(null);
 const breakdownRef = ref<InstanceType<typeof ViralBreakdownTab> | null>(null);
+
+const opEditTaskDialog = ref(false);
+const savingOpTask = ref(false);
+const opEditTaskForm = reactive({
+  id: 0,
+  title: "",
+  priority_stars: 3,
+  production_mode: "remix" as "remix" | "generate",
+  task_mode: "open" as "open" | "assigned",
+  assigned_to: null as number | null,
+  description: "",
+});
+
+async function loadAllTasks() {
+  allTasks.value = await apiRequest<any[]>("/tasks?scope=all");
+}
+
+function openOpEditTask(row: any) {
+  opEditTaskForm.id = row.id;
+  opEditTaskForm.title = row.title || "";
+  opEditTaskForm.priority_stars = row.priority_stars || 3;
+  opEditTaskForm.production_mode = row.production_mode === "generate" ? "generate" : "remix";
+  opEditTaskForm.task_mode = row.task_mode === "assigned" ? "assigned" : "open";
+  opEditTaskForm.assigned_to = row.assigned_to || null;
+  opEditTaskForm.description = row.description || "";
+  opEditTaskDialog.value = true;
+}
+
+async function submitOpEditTask() {
+  if (!opEditTaskForm.title.trim()) {
+    ElMessage.warning("请填写任务标题");
+    return;
+  }
+  savingOpTask.value = true;
+  try {
+    await apiRequest(`/tasks/${opEditTaskForm.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        title: opEditTaskForm.title,
+        priority_stars: opEditTaskForm.priority_stars,
+        production_mode: opEditTaskForm.production_mode,
+        task_mode: opEditTaskForm.task_mode,
+        assigned_to: opEditTaskForm.assigned_to,
+        description: opEditTaskForm.description,
+      }),
+    });
+    ElMessage.success("任务修改已保存");
+    opEditTaskDialog.value = false;
+    await loadAllTasks();
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "修改任务失败");
+  } finally {
+    savingOpTask.value = false;
+  }
+}
+
+async function handleOpDeleteTask(row: any) {
+  try {
+    await ElMessageBox.confirm(`确定删除任务「${row.title}」？删除后不可恢复。`, "删除任务", {
+      type: "warning",
+      confirmButtonText: "确认删除",
+      cancelButtonText: "取消",
+    });
+    await apiRequest(`/tasks/${row.id}`, { method: "DELETE" });
+    ElMessage.success("任务已删除");
+    await loadAllTasks();
+  } catch (err: any) {
+    if (err !== "cancel") {
+      ElMessage.error(err?.detail || "删除任务失败");
+    }
+  }
+}
+const aiProgress = reactive({ active: false, percent: 0, label: "" });
+let aiProgressTimer: ReturnType<typeof setInterval> | null = null;
+
+function startAiProgress(title: string) {
+  if (aiProgressTimer) clearInterval(aiProgressTimer);
+  aiProgress.active = true;
+  aiProgress.percent = 12;
+  aiProgress.label = `正在 AI 拆解《${title}》：拉取视频 → FFmpeg 抽关键帧 → Qwen3-VL-Plus 多模态分析...`;
+  aiProgressTimer = setInterval(() => {
+    if (aiProgress.percent < 90) {
+      aiProgress.percent = Math.min(90, aiProgress.percent + Math.floor(Math.random() * 8 + 4));
+    }
+  }, 450);
+}
+
+function stopAiProgress(done: boolean) {
+  if (aiProgressTimer) {
+    clearInterval(aiProgressTimer);
+    aiProgressTimer = null;
+  }
+  if (done) {
+    aiProgress.percent = 100;
+    aiProgress.label = "AI 拆解完成，正在跳转爆款拆解台...";
+    setTimeout(() => {
+      aiProgress.active = false;
+      aiProgress.percent = 0;
+    }, 500);
+  } else {
+    aiProgress.active = false;
+    aiProgress.percent = 0;
+  }
+}
 
 const uploadDialog = ref(false);
 const uploading = ref(false);
@@ -306,8 +586,11 @@ async function submitExtractBgm() {
   mediaBusy.value = true;
   try {
     const res = await apiRequest<any>("/media/extract-bgm", { method: "POST", body: JSON.stringify(bgmForm) });
-    ElMessage.success(`音频提取成功（${res.duration_sec}s），已加入 BGM 库`);
+    ElMessage.success(`音频提取成功（${res.duration_sec}s），展开该视频即可试听和下载`);
     bgmDialog.value = false;
+    if (bgmForm.source_asset_id) {
+      assetBgmsMap[bgmForm.source_asset_id] = await apiRequest<any[]>(`/assets/${bgmForm.source_asset_id}/bgms`);
+    }
   } catch (err: any) {
     ElMessage.error(err?.detail || "提取失败");
   } finally {
@@ -336,7 +619,7 @@ async function loadInit() {
   ]);
   frameworks.value = fw;
   editors.value = u.filter((item) => item.role === "editor");
-  await loadAssets();
+  await Promise.all([loadAssets(), loadAllTasks()]);
 }
 
 async function submitAsset() {
@@ -392,13 +675,17 @@ async function previewAsset(assetId: number) {
 }
 
 async function runBreakdown(asset: any) {
+  startAiProgress(asset.title);
   try {
     const res = await apiRequest<any>(`/analyses/${asset.id}/run`, { method: "POST" });
+    stopAiProgress(true);
     ElMessage.success(res.reused_from_cache ? "命中知识库缓存（0 算力复用）" : "爆款 7 段拆解完成并已入库");
     focusAssetId.value = asset.id;
+    router.push("/operator?tab=breakdown");
     activeTab.value = "breakdown";
     await breakdownRef.value?.reload();
   } catch (err: any) {
+    stopAiProgress(false);
     ElMessage.error(err?.detail || "拆解失败");
   }
 }
@@ -414,6 +701,10 @@ async function openTaskModal(asset: any) {
 }
 
 async function submitTask() {
+  if (!newTask.title.trim()) {
+    ElMessage.warning("请填写任务标题");
+    return;
+  }
   uploading.value = true;
   try {
     let targetAssetId = newTask.asset_id;
@@ -456,6 +747,7 @@ async function submitTask() {
     });
     ElMessage.success(`已发布 ${res.priority_stars}★ 复刻任务，系统自动生成 ${res.generated_prompts?.length || 0} 条提示词`);
     taskDialog.value = false;
+    await loadAllTasks();
   } catch (err: any) {
     ElMessage.error(err?.detail || "发布失败");
   } finally {
@@ -471,5 +763,69 @@ onMounted(loadInit);
   display: flex;
   justify-content: space-between;
   margin-bottom: 14px;
+}
+.ai-progress-banner {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 8px;
+}
+.ai-progress-top {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1d4ed8;
+  margin-bottom: 6px;
+}
+.sidebar-driven-tabs :deep(> .el-tabs__header) {
+  display: none;
+}
+.bgm-expand-box {
+  padding: 10px 18px;
+  background: #f8fafc;
+  border-radius: 6px;
+}
+.bgm-expand-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: #334155;
+}
+.bgm-expand-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bgm-expand-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 10px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.bgm-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.bgm-expand-empty {
+  font-size: 12px;
+  color: #94a3b8;
+  padding: 6px 0;
+}
+.dl-link {
+  color: #2563eb;
+  text-decoration: none;
+  font-size: 12px;
+}
+.dl-link:hover {
+  text-decoration: underline;
 }
 </style>

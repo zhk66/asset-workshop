@@ -1,14 +1,38 @@
 <template>
   <div class="breakdown-wrap">
-    <div class="top-bar">
-      <div class="left-tools">
-        <el-input v-model="keyword" placeholder="搜索爆款标题/口播词" style="width: 240px" clearable @change="loadList" />
-        <el-button @click="loadList">刷新知识库</el-button>
-      </div>
-      <el-tag v-if="current" type="success" effect="plain">
-        {{ current.reused_from_cache ? "已解析入库 · 0 Token 复用" : "本次新解析已入库" }} · 模型: {{ current.provider_model }}
-      </el-tag>
+    <!-- 顶部一体化切换：拆解分镜与并发混剪无缝衔接，无需反复切页面刷新 -->
+    <div class="workspace-switch-bar">
+      <el-radio-group v-model="subPanel" size="default" @change="onSubPanelChange">
+        <el-radio-button value="breakdown">① 爆款拆解 &amp; 分镜音画分离</el-radio-button>
+        <el-radio-button value="remix">② 同产品并发批产 &amp; 自由排列混剪</el-radio-button>
+      </el-radio-group>
+      <el-button
+        v-if="subPanel === 'breakdown' && current?.product_name"
+        type="warning"
+        plain
+        size="small"
+        @click="jumpToRemixForCurrentProduct"
+      >
+        直接混剪【{{ current.product_name }}】同品片段 →
+      </el-button>
     </div>
+
+    <!-- 子面板 2：内嵌同产品自由排列并发混剪台（自动实时刷新，无需手动刷新网页） -->
+    <div v-if="subPanel === 'remix'">
+      <BatchProductionTab ref="batchTabRef" :preset-product="current?.product_name || null" />
+    </div>
+
+    <!-- 子面板 1：爆款拆解 & 分镜纯画面/BGM分离 -->
+    <div v-else>
+      <div class="top-bar">
+        <div class="left-tools">
+          <el-input v-model="keyword" placeholder="搜索爆款标题/口播词" style="width: 240px" clearable @change="loadList" />
+          <el-button @click="loadList">刷新知识库</el-button>
+        </div>
+        <el-tag v-if="current" type="success" effect="plain">
+          {{ current.reused_from_cache ? "已解析入库 · 0 Token 复用" : "本次新解析已入库" }} · 模型: {{ current.provider_model }}
+        </el-tag>
+      </div>
 
     <el-row :gutter="16">
       <!-- 左侧：知识库列表 + 视频播放器 -->
@@ -56,6 +80,15 @@
             </div>
           </template>
 
+          <!-- AI 拆解进度条（解决点击后静默等待观感差问题） -->
+          <div v-if="aiProgress.active" class="ai-progress-box">
+            <div class="ai-progress-label">
+              <span>{{ aiProgress.label }}</span>
+              <span>{{ aiProgress.percent }}%</span>
+            </div>
+            <el-progress :percentage="aiProgress.percent" :stroke-width="10" striped striped-flow />
+          </div>
+
           <!-- View 1: Existing 7-Segment Highlight Curve -->
           <div v-if="viewMode === 'segments7'">
             <div class="seg-strip">
@@ -81,6 +114,84 @@
               <p><el-tag size="small" type="success" effect="plain">执行要点</el-tag> {{ activeSeg.execution_tips }}</p>
               <p><el-tag size="small" type="warning" effect="plain">画面建议</el-tag> {{ activeSeg.visuals }}</p>
             </div>
+
+            <!-- 图4 需求：点击分镜后自动拆成「左边：已分开的分镜视频」+「右边：独立分离的 BGM 预览」 -->
+            <el-row :gutter="14" class="split-preview-row">
+              <el-col :span="12">
+                <div class="split-panel">
+                  <div class="split-panel-head">
+                    <strong>已经分开的分镜视频（纯画面 · 槽位 {{ activeSeg?.slot }}）</strong>
+                    <div style="display: flex; gap: 8px; align-items: center">
+                      <a
+                        v-if="segSplit?.video_download_url"
+                        :href="segSplit.video_download_url"
+                        download
+                        class="split-dl-btn"
+                      >
+                        本地下载
+                      </a>
+                      <el-button
+                        v-if="segSplit?.video_url"
+                        size="small"
+                        type="primary"
+                        :loading="savingSplitClip"
+                        @click="saveSplitClipToAssets"
+                      >
+                        {{ savedClipId ? `已入库 #${savedClipId}` : "存入素材库" }}
+                      </el-button>
+                    </div>
+                  </div>
+                  <div v-if="segSplitLoading" class="split-loading">
+                    <el-progress :percentage="70" :indeterminate="true" :stroke-width="6" />
+                    <span>FFmpeg 正在物理拆分该分镜纯画面与音轨...</span>
+                  </div>
+                  <div v-else-if="segSplit?.video_url">
+                    <video :src="segSplit.video_url" controls style="width: 100%; max-height: 220px; background: #000; border-radius: 6px" />
+                    <div class="split-meta">
+                      区间：{{ segSplit.start_sec }}s – {{ segSplit.end_sec }}s（{{ segSplit.duration_sec }}s）· 纯静音画面轨 · 产品：{{ current.product_name || segSplit.product_name || "未标品" }}
+                    </div>
+                  </div>
+                  <div v-else class="split-empty">{{ segSplitError || "点击上方任意分镜卡片，自动拆出独立分镜视频" }}</div>
+                </div>
+              </el-col>
+              <el-col :span="12">
+                <div class="split-panel">
+                  <div class="split-panel-head">
+                    <strong>BGM / 分离音频（可独立试听）</strong>
+                    <div style="display: flex; gap: 8px; align-items: center">
+                      <a
+                        v-if="segSplit?.audio_download_url"
+                        :href="segSplit.audio_download_url"
+                        download
+                        class="split-dl-btn"
+                      >
+                        本地下载
+                      </a>
+                      <el-button
+                        v-if="segSplit?.audio_url"
+                        size="small"
+                        type="success"
+                        :loading="savingSplitBgm"
+                        @click="saveSplitBgmToLib"
+                      >
+                        {{ savedBgmId ? `已入库 #${savedBgmId}` : "存进 BGM 库" }}
+                      </el-button>
+                    </div>
+                  </div>
+                  <div v-if="segSplitLoading" class="split-loading">
+                    <el-progress :percentage="70" :indeterminate="true" :stroke-width="6" status="success" />
+                    <span>正在独立提取该分镜音频/BGM...</span>
+                  </div>
+                  <div v-else-if="segSplit?.audio_url" class="bgm-preview-body">
+                    <audio :src="segSplit.audio_url" controls style="width: 100%" />
+                    <div class="split-meta">
+                      已与左侧画面物理分离（MP3）· 存库后自动挂在素材库该视频的展开三角下，随时试听下载
+                    </div>
+                  </div>
+                  <div v-else class="split-empty">{{ segSplitError || "该分镜无音频轨或尚未拆分" }}</div>
+                </div>
+              </el-col>
+            </el-row>
 
             <div ref="chartEl" class="chart-box" />
 
@@ -124,16 +235,41 @@
         <el-empty v-else description="暂无已拆解爆款，请先在素材库中对任意视频点击“AI 拆解”" />
       </el-col>
     </el-row>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import * as echarts from "echarts";
 import { ElMessage } from "element-plus";
 import { apiRequest } from "../api/client";
+import BatchProductionTab from "./BatchProductionTab.vue";
 
 const props = defineProps<{ focusAssetId?: number | null }>();
+const emit = defineEmits<{
+  (e: "asset-saved"): void;
+  (e: "bgm-saved"): void;
+}>();
+
+const subPanel = ref<"breakdown" | "remix">("breakdown");
+const batchTabRef = ref<InstanceType<typeof BatchProductionTab> | null>(null);
+
+async function onSubPanelChange() {
+  if (subPanel.value === "remix") {
+    await nextTick();
+    await batchTabRef.value?.reload(current.value?.product_name || null);
+  } else {
+    await nextTick();
+    renderChart();
+  }
+}
+
+async function jumpToRemixForCurrentProduct() {
+  subPanel.value = "remix";
+  await nextTick();
+  await batchTabRef.value?.reload(current.value?.product_name || null);
+}
 
 const keyword = ref("");
 const analyses = ref<any[]>([]);
@@ -146,17 +282,147 @@ const videoUrl = ref("");
 const videoRef = ref<HTMLVideoElement | null>(null);
 const chartEl = ref<HTMLDivElement | null>(null);
 let chartInstance: echarts.ECharts | null = null;
+let chartResizeObserver: ResizeObserver | null = null;
+
+// Split segment video + BGM preview state (图4)
+const segSplit = ref<any | null>(null);
+const segSplitLoading = ref(false);
+const segSplitError = ref("");
+const savingSplitClip = ref(false);
+const savingSplitBgm = ref(false);
+const savedClipId = ref<number | null>(null);
+const savedBgmId = ref<number | null>(null);
+const splitCache = new Map<string, any>();
+
+// AI analysis progress bar state
+const aiProgress = reactive({ active: false, percent: 0, label: "" });
+let progressTimer: ReturnType<typeof setInterval> | null = null;
+
+function startProgress(label: string) {
+  stopProgress();
+  aiProgress.active = true;
+  aiProgress.percent = 12;
+  aiProgress.label = label;
+  progressTimer = setInterval(() => {
+    if (aiProgress.percent < 88) {
+      aiProgress.percent = Math.min(88, aiProgress.percent + Math.floor(Math.random() * 9 + 4));
+    }
+  }, 450);
+}
+
+function stopProgress(done = false) {
+  if (progressTimer) {
+    clearInterval(progressTimer);
+    progressTimer = null;
+  }
+  if (done) {
+    aiProgress.percent = 100;
+    setTimeout(() => {
+      aiProgress.active = false;
+      aiProgress.percent = 0;
+    }, 500);
+  } else {
+    aiProgress.active = false;
+    aiProgress.percent = 0;
+  }
+}
 
 const activeSeg = computed(() => current.value?.segments?.[activeSegIdx.value] ?? null);
 
+async function loadSegmentSplit(assetId: number, slot: string) {
+  savedClipId.value = null;
+  savedBgmId.value = null;
+  const key = `${assetId}:${slot}`;
+  if (splitCache.has(key)) {
+    segSplit.value = splitCache.get(key);
+    segSplitError.value = "";
+    return;
+  }
+  segSplitLoading.value = true;
+  segSplitError.value = "";
+  segSplit.value = null;
+  try {
+    const res = await apiRequest<any>(`/analyses/${assetId}/segments/${slot}/split-preview`, {
+      method: "POST",
+    });
+    splitCache.set(key, res);
+    segSplit.value = res;
+  } catch (err: any) {
+    segSplitError.value = err?.detail || "该素材暂无可拆分的真实视频文件";
+  } finally {
+    segSplitLoading.value = false;
+  }
+}
+
+async function saveSplitClipToAssets() {
+  if (!current.value || !segSplit.value) return;
+  savingSplitClip.value = true;
+  try {
+    const prod = current.value.product_name || segSplit.value.product_name || "";
+    const created = await apiRequest<{ id: number }>("/assets", {
+      method: "POST",
+      body: JSON.stringify({
+        title: `${current.value.asset_title}-分镜${segSplit.value.slot}(纯画面)`,
+        asset_type: "raw_clip",
+        category: current.value.category || "大健康",
+        product_name: prod || null,
+        slot_hint: segSplit.value.slot,
+        object_key: segSplit.value.video_object_key,
+        duration_sec: segSplit.value.duration_sec,
+        tags: {
+          source: "breakdown_split",
+          parent_asset_id: current.value.asset_id,
+          slot: segSplit.value.slot,
+        },
+      }),
+    });
+    savedClipId.value = created.id;
+    emit("asset-saved");
+    ElMessage.success(
+      `已存入素材库 #${created.id}（产品：${prod || "未标品"}，已进入「拆解知识库分镜」混剪池）`
+    );
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "入库失败");
+  } finally {
+    savingSplitClip.value = false;
+  }
+}
+
+async function saveSplitBgmToLib() {
+  if (!current.value || !segSplit.value || !segSplit.value.audio_object_key) return;
+  savingSplitBgm.value = true;
+  try {
+    const created = await apiRequest<{ id: number }>("/bgm", {
+      method: "POST",
+      body: JSON.stringify({
+        title: `${current.value.asset_title}-分镜${segSplit.value.slot}音频`,
+        object_key: segSplit.value.audio_object_key,
+        video_type: "痛点养护",
+        mood: `源自拆解分镜 ${segSplit.value.slot} [asset:${current.value.asset_id}]`,
+        duration_sec: segSplit.value.duration_sec,
+      }),
+    });
+    savedBgmId.value = created.id;
+    emit("bgm-saved");
+    ElMessage.success(`已关联保存 BGM #${created.id}（在素材库展开该视频即可试听下载）`);
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "保存 BGM 失败");
+  } finally {
+    savingSplitBgm.value = false;
+  }
+}
+
 async function runOtc12(assetId: number, force = false) {
   otcLoading.value = true;
+  startProgress("正在调用 Qwen-Plus 执行 OTC 12 工位语义拆片（11 条互斥规则）...");
   try {
     otcData.value = await apiRequest<any>(`/analyses/${assetId}/otc12-semantic`, {
       method: "POST",
       body: JSON.stringify({ force }),
     });
+    stopProgress(true);
   } catch (err: any) {
+    stopProgress(false);
     ElMessage.error(err?.detail || "OTC 12工位语义拆片失败");
   } finally {
     otcLoading.value = false;
@@ -209,6 +475,10 @@ async function selectAnalysis(item: any | null) {
   } else if (viewMode.value === "segments7") {
     await nextTick();
     renderChart();
+    const firstSlot = item.segments?.[0]?.slot;
+    if (firstSlot) {
+      loadSegmentSplit(item.asset_id, firstSlot);
+    }
   }
 }
 
@@ -222,21 +492,37 @@ function pickSegment(idx: number) {
       // ignore if placeholder video not loaded
     }
   }
+  if (seg && current.value) {
+    loadSegmentSplit(current.value.asset_id, seg.slot);
+  }
 }
 
 async function rerun(assetId: number) {
+  startProgress("正在 FFmpeg 抽关键帧 + 调用 Qwen3-VL-Plus 多模态拆解 7 段结构...");
   try {
     const updated = await apiRequest<any>(`/analyses/${assetId}/run?force=true`, { method: "POST" });
+    stopProgress(true);
     ElMessage.success("重新解析完成并已更新知识库");
+    splitCache.clear();
     await loadList();
     await selectAnalysis(updated);
   } catch (err: any) {
+    stopProgress(false);
     ElMessage.error(err?.detail || "解析失败");
   }
 }
 
 function renderChart() {
   if (!chartEl.value || !current.value?.highlights?.timeline) return;
+  // Guard against hidden tab width=0 causing squished ECharts (图3 bug fix!)
+  if (chartEl.value.clientWidth < 120) {
+    setupChartObserver();
+    return;
+  }
+  if (chartInstance && chartInstance.getDom() !== chartEl.value) {
+    chartInstance.dispose();
+    chartInstance = null;
+  }
   if (!chartInstance) {
     chartInstance = echarts.init(chartEl.value);
   }
@@ -244,7 +530,7 @@ function renderChart() {
   chartInstance.setOption({
     tooltip: { trigger: "axis" },
     legend: { data: ["点击指数", "点赞指数"], bottom: 0 },
-    grid: { top: 20, left: 40, right: 20, bottom: 32 },
+    grid: { top: 20, left: 44, right: 24, bottom: 34 },
     xAxis: { type: "category", data: tl.map((p) => `${p.sec}s`) },
     yAxis: { type: "value", min: 0, max: 100 },
     series: [
@@ -252,6 +538,23 @@ function renderChart() {
       { name: "点赞指数", type: "line", smooth: true, data: tl.map((p) => p.like_index), itemStyle: { color: "#f59e0b" } },
     ],
   });
+  chartInstance.resize();
+  setupChartObserver();
+}
+
+function setupChartObserver() {
+  if (!chartEl.value || chartResizeObserver) return;
+  chartResizeObserver = new ResizeObserver((entries) => {
+    const w = entries[0]?.contentRect?.width || 0;
+    if (w >= 120) {
+      if (!chartInstance && current.value?.highlights?.timeline) {
+        renderChart();
+      } else {
+        chartInstance?.resize();
+      }
+    }
+  });
+  chartResizeObserver.observe(chartEl.value);
 }
 
 watch(
@@ -263,6 +566,9 @@ watch(
 
 onMounted(loadList);
 onBeforeUnmount(() => {
+  stopProgress(false);
+  chartResizeObserver?.disconnect();
+  chartResizeObserver = null;
   chartInstance?.dispose();
   chartInstance = null;
 });
@@ -271,6 +577,14 @@ defineExpose({ reload: loadList });
 </script>
 
 <style scoped>
+.workspace-switch-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #e5e7eb;
+}
 .top-bar {
   display: flex;
   justify-content: space-between;
@@ -398,5 +712,75 @@ defineExpose({ reload: loadList });
   font-size: 13px;
   color: #1e293b;
   line-height: 1.6;
+}
+.ai-progress-box {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 8px;
+}
+.ai-progress-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #1d4ed8;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.split-preview-row {
+  margin-bottom: 14px;
+}
+.split-panel {
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  border-radius: 8px;
+  padding: 10px 12px;
+  min-height: 150px;
+}
+.split-panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: #0f172a;
+  margin-bottom: 8px;
+}
+.split-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  color: #475569;
+  padding: 20px 8px;
+}
+.bgm-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+.split-meta {
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 4px;
+}
+.split-empty {
+  font-size: 12px;
+  color: #94a3b8;
+  padding: 28px 8px;
+  text-align: center;
+}
+.split-dl-btn {
+  font-size: 12px;
+  color: #2563eb;
+  text-decoration: none;
+  padding: 2px 8px;
+  border: 1px solid #bfdbfe;
+  border-radius: 4px;
+  background: #eff6ff;
+}
+.split-dl-btn:hover {
+  background: #dbeafe;
 }
 </style>

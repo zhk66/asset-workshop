@@ -2,7 +2,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.storage import storage
 from app.models.asset import Asset, AssetAnalysis, Framework
+from app.services.llm_client import (
+    chat_json,
+    chat_vision_json,
+    extract_video_keyframes_b64,
+    is_live_llm_enabled,
+)
 
 
 async def analyze_asset_once(
@@ -99,6 +106,58 @@ async def analyze_asset_once(
         "你看这几个日常细节，只要用对这个顺手的小方案，每天坚持几分钟，体验就会轻松很多。"
         "今天给大家准备了体验机制，点击下方就能了解详情。"
     )
+    hook_type_val = segments[0]["hook_type"]
+    selling_points_val = ["痛点强共鸣开场", "场景化直观演示", "合规细节背书", "清晰转化收口"]
+    provider_model_val = (
+        f"mock:{settings.vision_model}" if settings.llm_provider == "mock" else settings.vision_model
+    )
+    token_usage: dict = {}
+
+    if is_live_llm_enabled():
+        video_bytes = storage.get_bytes_if_exists(asset.object_key)
+        frames_b64 = extract_video_keyframes_b64(video_bytes, max_frames=4) if video_bytes else []
+        sys_p = (
+            "你是大健康/快消信息流爆款视频拆解专家。请仅返回严格 JSON 对象（不要任何多余文字），包含字段：\n"
+            '{"hook_type": "钩子类型(<=10字)", "selling_points": ["卖点1","卖点2","卖点3","卖点4"], '
+            '"asr_summary": "一段贴合该视频主题的口播摘要(80-150字，不含医疗绝对化承诺词)", '
+            '"slot_strategies": [{"slot":"01","strategy":"...","execution_tips":"...","visuals":"..."}, ...共7条01到07]}'
+        )
+        usr_p = (
+            f"请拆解素材《{asset.title}》（产品：{asset.product_name or '大健康产品'}，品类：{asset.category or '大健康'}，"
+            f"总长：{total_dur:.0f}秒），按 01–07 槽位（{slot_names}）给出实战策略、拍摄执行要点与画面建议。"
+        )
+        if frames_b64:
+            live_data, meta = await chat_vision_json(sys_p, usr_p, frames_b64)
+            if isinstance(live_data, dict):
+                provider_model_val = f"{settings.llm_provider}:{meta.get('model', settings.vision_model)}"
+                token_usage = meta
+        else:
+            live_data, meta = await chat_json(sys_p, usr_p)
+            if isinstance(live_data, dict):
+                provider_model_val = f"{settings.llm_provider}:{meta.get('model', settings.llm_model)}"
+                token_usage = meta
+
+        if isinstance(live_data, dict):
+            if live_data.get("asr_summary"):
+                asr_text = str(live_data["asr_summary"]).strip()
+            if live_data.get("hook_type"):
+                hook_type_val = str(live_data["hook_type"]).strip()[:40]
+            if isinstance(live_data.get("selling_points"), list) and live_data["selling_points"]:
+                selling_points_val = [str(x).strip() for x in live_data["selling_points"][:6] if str(x).strip()]
+            strat_map = {
+                str(item.get("slot")).zfill(2): item
+                for item in (live_data.get("slot_strategies") or [])
+                if isinstance(item, dict) and item.get("slot")
+            }
+            for seg in segments:
+                override = strat_map.get(seg["slot"])
+                if override:
+                    if override.get("strategy"):
+                        seg["strategy"] = str(override["strategy"]).strip()
+                    if override.get("execution_tips"):
+                        seg["execution_tips"] = str(override["execution_tips"]).strip()
+                    if override.get("visuals"):
+                        seg["visuals"] = str(override["visuals"]).strip()
 
     if existing is None:
         existing = AssetAnalysis(
@@ -114,12 +173,11 @@ async def analyze_asset_once(
         "duration_sec": total_dur,
         "timeline": timeline_points,
         "summary": f"全片共 7 个结构化分镜，总长 {total_dur:.0f}s，核心转化峰值位于 01 痛点钩子与 04 过程演示。",
+        "token_usage": token_usage,
     }
-    existing.hook_type = segments[0]["hook_type"]
-    existing.selling_points = ["痛点强共鸣开场", "场景化直观演示", "合规细节背书", "清晰转化收口"]
-    existing.provider_model = (
-        f"mock:{settings.vision_model}" if settings.llm_provider == "mock" else settings.vision_model
-    )
+    existing.hook_type = hook_type_val
+    existing.selling_points = selling_points_val
+    existing.provider_model = provider_model_val
 
     await db.commit()
     await db.refresh(existing)
@@ -338,14 +396,49 @@ async def analyze_otc12_semantic(
 
     settings = get_settings()
     gemma_prompt = build_gemma4_otc12_prompt(normalized_slices)
+    provider_model_otc = "mock:gemma4-otc12-rules"
+    otc_token_usage: dict = {}
+
+    if is_live_llm_enabled():
+        live_arr, meta = await chat_json(
+            system_prompt=gemma_prompt["system_prompt"],
+            user_prompt=gemma_prompt["user_prompt"],
+            temperature=0.05,
+            max_tokens=2200,
+        )
+        if isinstance(live_arr, list) and live_arr:
+            validated: list[dict] = []
+            allowed_set = set(OTC_12_STATIONS)
+            for item in live_arr:
+                if not isinstance(item, dict):
+                    continue
+                lbl = str(item.get("工位标签") or "").strip()
+                st_t = str(item.get("起始时间") or "").strip()
+                ed_t = str(item.get("结束时间") or "").strip()
+                sids = item.get("包含原子切片ID")
+                txt = str(item.get("工位原文") or "").strip()
+                if lbl in allowed_set and st_t and ed_t and isinstance(sids, list) and txt:
+                    validated.append(
+                        {
+                            "工位标签": lbl,
+                            "起始时间": st_t,
+                            "结束时间": ed_t,
+                            "包含原子切片ID": [str(x) for x in sids],
+                            "工位原文": txt,
+                        }
+                    )
+            if validated:
+                merged_stations = validated
+                provider_model_otc = f"{settings.llm_provider}:{meta.get('model', settings.llm_model)}"
+                otc_token_usage = meta
+
     result_payload = {
         "asset_id": asset.id,
         "asset_title": asset.title,
         "schema_version": "gemma4_otc_12_v1",
         "usage_boundary": "仅用于原片语义理解（忠实保留原顺序与原始时间戳），严禁直接混入生产混剪 A–G 编排槽位",
-        "provider_model": (
-            "mock:gemma4-otc12-rules" if settings.llm_provider == "mock" else settings.llm_model
-        ),
+        "provider_model": provider_model_otc,
+        "token_usage": otc_token_usage,
         "allowed_stations": list(OTC_12_STATIONS),
         "exclusion_rules_count": len(OTC_12_MUTUAL_EXCLUSION_RULES),
         "atomic_slices_count": len(normalized_slices),

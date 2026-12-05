@@ -320,3 +320,225 @@ async def test_phase6c_two_stage_workflow_canvas_and_rbac(client: AsyncClient):
                 await db.execute(delete(Task).where(Task.id.in_(created_task_ids)))
             await db.execute(delete(Asset).where(Asset.id == ref_id))
             await db.commit()
+
+
+async def test_phase6_fixes_open_pool_two_editors_and_segment_split_preview(client: AsyncClient):
+    """Verify: (1) After editor1 claims an open task (1/2), editor2 still sees it in open_pool and claims 2/2;
+    (2) Clicking a breakdown segment physically splits pure video MP4 + separated BGM MP3 via FFmpeg."""
+    from pathlib import Path
+    import httpx
+    from app.core.storage import storage
+    from app.models.task import AssetClaim
+
+    op_token = await _login(client, "operator", "operator123")
+    ed1_token = await _login(client, "editor1", "editor123")
+    ed2_token = await _login(client, "editor2", "editor123")
+    ed3_token = await _login(client, "editor3", "editor123")
+
+    # Upload a real MP4 to MinIO so FFmpeg segment split runs for real
+    real_mp4 = Path(r"D:\AGY_Work\inputs\飞书20261204-165838.mp4")
+    uid = uuid.uuid4().hex[:8]
+    obj_key = f"team_1/external_viral/seg_split_{uid}.mp4"
+    storage.upload_file(str(real_mp4), obj_key, content_type="video/mp4")
+
+    a_res = await client.post(
+        "/api/v1/assets",
+        headers={"Authorization": f"Bearer {op_token}"},
+        json={
+            "title": "分镜拆离与双人抢单实测片",
+            "asset_type": "external_viral",
+            "product_name": "草本护膝贴",
+            "object_key": obj_key,
+            "duration_sec": 30.0,
+            "max_concurrent_claims": 2,
+        },
+    )
+    assert a_res.status_code == 201, a_res.text
+    asset_id = a_res.json()["id"]
+    task_id = None
+    try:
+        # 1. Single open-pool task -> editor1 claims (1/2) -> STILL visible to editor2 in open_pool!
+        t_res = await client.post(
+            "/api/v1/tasks",
+            headers={"Authorization": f"Bearer {op_token}"},
+            json={"title": "双人可抢开放单", "asset_id": asset_id, "task_mode": "open", "priority_stars": 5},
+        )
+        assert t_res.status_code == 201, t_res.text
+        task_id = t_res.json()["id"]
+
+        c1 = await client.post(f"/api/v1/tasks/{task_id}/claim", headers={"Authorization": f"Bearer {ed1_token}"})
+        assert c1.status_code == 200 and c1.json()["active_asset_claims"] == 1
+
+        # editor1 no longer sees it in open_pool (it's in 'mine'), while editor2 STILL sees it in open_pool!
+        ed1_pool = (await client.get("/api/v1/tasks?scope=open_pool", headers={"Authorization": f"Bearer {ed1_token}"})).json()
+        ed2_pool = (await client.get("/api/v1/tasks?scope=open_pool", headers={"Authorization": f"Bearer {ed2_token}"})).json()
+        assert all(t["id"] != task_id for t in ed1_pool)
+        assert any(t["id"] == task_id and t["active_asset_claims"] == 1 for t in ed2_pool)
+
+        # editor2 claims the SAME task (2/2) -> OK!
+        c2 = await client.post(f"/api/v1/tasks/{task_id}/claim", headers={"Authorization": f"Bearer {ed2_token}"})
+        assert c2.status_code == 200 and c2.json()["active_asset_claims"] == 2
+
+        # Both editor1 and editor2 see it in 'mine' as in_progress
+        ed1_mine = (await client.get("/api/v1/tasks?scope=mine", headers={"Authorization": f"Bearer {ed1_token}"})).json()
+        ed2_mine = (await client.get("/api/v1/tasks?scope=mine", headers={"Authorization": f"Bearer {ed2_token}"})).json()
+        assert any(t["id"] == task_id and t["status"] == "in_progress" for t in ed1_mine)
+        assert any(t["id"] == task_id and t["status"] == "in_progress" for t in ed2_mine)
+
+        # editor3 tries to claim (3rd) -> blocked 409!
+        c3 = await client.post(f"/api/v1/tasks/{task_id}/claim", headers={"Authorization": f"Bearer {ed3_token}"})
+        assert c3.status_code == 409
+
+        # editor1 releases -> drops to 1/2, editor2 still holds active claim!
+        rel1 = await client.post(f"/api/v1/tasks/{task_id}/release?complete=false", headers={"Authorization": f"Bearer {ed1_token}"})
+        assert rel1.status_code == 200 and rel1.json()["active_asset_claims"] == 1
+
+        # 2. Segment split preview (图4): run breakdown then physically split slot 01 into pure MP4 + separated MP3
+        an = await client.post(f"/api/v1/analyses/{asset_id}/run", headers={"Authorization": f"Bearer {op_token}"})
+        assert an.status_code == 200
+        sp = await client.post(
+            f"/api/v1/analyses/{asset_id}/segments/01/split-preview",
+            headers={"Authorization": f"Bearer {op_token}"},
+        )
+        assert sp.status_code == 200, sp.text
+        sp_data = sp.json()
+        assert sp_data["video_url"]
+        assert sp_data["has_audio"] is True and sp_data["audio_url"]
+        v_check = httpx.get(sp_data["video_url"], timeout=15)
+        a_check = httpx.get(sp_data["audio_url"], timeout=15)
+        assert v_check.status_code == 200 and len(v_check.content) > 1000
+        assert a_check.status_code == 200 and len(a_check.content) > 500
+
+        # 3. Product image upload-url returns preview_url directly (图5)
+        up = await client.post(
+            "/api/v1/assets/upload-url",
+            headers={"Authorization": f"Bearer {op_token}"},
+            json={"filename": "prod.png", "asset_type": "product_image", "content_type": "image/png"},
+        )
+        assert up.status_code == 200 and up.json()["preview_url"]
+
+        # 4. Task edit & delete RBAC: ONLY admin & operator allowed; editor receives 403 权限不足
+        ed_patch_forbid = await client.patch(
+            f"/api/v1/tasks/{task_id}",
+            headers={"Authorization": f"Bearer {ed1_token}"},
+            json={"title": "剪辑试图越权修改", "priority_stars": 4},
+        )
+        assert ed_patch_forbid.status_code == 403 and "权限不足" in ed_patch_forbid.json()["detail"]
+
+        ed_del_forbid = await client.delete(
+            f"/api/v1/tasks/{task_id}",
+            headers={"Authorization": f"Bearer {ed1_token}"},
+        )
+        assert ed_del_forbid.status_code == 403 and "权限不足" in ed_del_forbid.json()["detail"]
+
+        op_patch = await client.patch(
+            f"/api/v1/tasks/{task_id}",
+            headers={"Authorization": f"Bearer {op_token}"},
+            json={"title": "双人可抢开放单-已修改", "priority_stars": 4},
+        )
+        assert op_patch.status_code == 200 and op_patch.json()["title"] == "双人可抢开放单-已修改"
+
+        # 5. Direct download URLs + BGM library save + NAS scanner + distinct products + editor breakdown access
+        ed_split = await client.post(
+            f"/api/v1/analyses/{asset_id}/segments/01/split-preview",
+            headers={"Authorization": f"Bearer {ed1_token}"},
+        )
+        assert ed_split.status_code == 200 and ed_split.json()["video_download_url"]
+        assert sp_data["video_download_url"] and "attachment" in sp_data["video_download_url"]
+        assert sp_data["audio_download_url"] and "attachment" in sp_data["audio_download_url"]
+        bgm_save = await client.post(
+            "/api/v1/bgm",
+            headers={"Authorization": f"Bearer {op_token}"},
+            json={
+                "title": "分镜01实测BGM",
+                "object_key": sp_data["audio_object_key"],
+                "video_type": "痛点养护",
+                "duration_sec": sp_data["duration_sec"],
+            },
+        )
+        assert bgm_save.status_code == 201 and bgm_save.json()["download_url"]
+        created_bgm_id = bgm_save.json()["id"]
+        await client.delete(f"/api/v1/bgm/{created_bgm_id}", headers={"Authorization": f"Bearer {op_token}"})
+
+        prods = await client.get("/api/v1/assets/products", headers={"Authorization": f"Bearer {op_token}"})
+        assert prods.status_code == 200 and "草本护膝贴" in prods.json()
+        nas_scan = await client.get(
+            "/api/v1/assets/nas-product-clips?product_name=草本护膝贴",
+            headers={"Authorization": f"Bearer {op_token}"},
+        )
+        assert nas_scan.status_code == 200 and len(nas_scan.json()["scanned_roots"]) >= 1
+
+        # 6. Operator deletes task cleanly (204)
+        op_del = await client.delete(
+            f"/api/v1/tasks/{task_id}",
+            headers={"Authorization": f"Bearer {op_token}"},
+        )
+        assert op_del.status_code == 204
+        task_id = None
+
+        # 7. Auto ffprobe duration + per-asset associated BGMs + 3-tier delete approval workflow
+        admin_token = await _login(client, "admin", "admin123")
+        a_auto = await client.post(
+            "/api/v1/assets",
+            headers={"Authorization": f"Bearer {op_token}"},
+            json={
+                "title": "自动探测时长与删除审批实测片",
+                "asset_type": "raw_clip",
+                "product_name": "草本护膝贴",
+                "object_key": obj_key,
+                # duration_sec intentionally omitted -> backend ffprobe fills it!
+            },
+        )
+        assert a_auto.status_code == 201
+        auto_id = a_auto.json()["id"]
+        assert a_auto.json()["duration_sec"] is not None and a_auto.json()["duration_sec"] > 0
+
+        # Associated BGMs endpoint returns saved split BGM cleanly
+        bgm_save2 = await client.post(
+            "/api/v1/bgm",
+            headers={"Authorization": f"Bearer {op_token}"},
+            json={
+                "title": "关联展开BGM",
+                "object_key": sp_data["audio_object_key"],
+                "video_type": "痛点养护",
+                "mood": f"源自拆解 [asset:{auto_id}]",
+            },
+        )
+        bgm2_id = bgm_save2.json()["id"]
+        bgms_for_asset = await client.get(
+            f"/api/v1/assets/{auto_id}/bgms",
+            headers={"Authorization": f"Bearer {ed1_token}"},
+        )
+        assert bgms_for_asset.status_code == 200
+        assert any(b["id"] == bgm2_id and b["download_url"] for b in bgms_for_asset.json())
+        await client.delete(f"/api/v1/bgm/{bgm2_id}", headers={"Authorization": f"Bearer {op_token}"})
+
+        # Operator requests delete -> pending_delete approval message sent to Admin
+        req_del = await client.delete(
+            f"/api/v1/assets/{auto_id}?reason=测试重复素材清理",
+            headers={"Authorization": f"Bearer {op_token}"},
+        )
+        assert req_del.status_code == 200 and req_del.json()["action"] == "approval_requested"
+
+        # Admin sees it in delete-requests inbox -> rejects first (restores), then approves (deletes)
+        inbox = await client.get("/api/v1/assets/delete-requests", headers={"Authorization": f"Bearer {admin_token}"})
+        assert inbox.status_code == 200 and any(r["asset_id"] == auto_id for r in inbox.json())
+
+        rej = await client.post(
+            f"/api/v1/assets/{auto_id}/approve-delete?approve=false",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert rej.status_code == 200 and rej.json()["action"] == "rejected"
+
+        app_del = await client.post(
+            f"/api/v1/assets/{auto_id}/approve-delete?approve=true",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert app_del.status_code == 200 and app_del.json()["action"] == "approved_and_deleted"
+    finally:
+        async with AsyncSessionLocal() as db:
+            if task_id:
+                await db.execute(delete(AssetClaim).where(AssetClaim.task_id == task_id))
+                await db.execute(delete(Task).where(Task.id == task_id))
+            await db.execute(delete(Asset).where(Asset.id == asset_id))
+            await db.commit()

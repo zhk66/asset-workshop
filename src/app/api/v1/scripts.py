@@ -11,6 +11,8 @@ from app.core.storage import storage
 from app.models.asset import Framework
 from app.models.auth import User, UserRole
 from app.models.production import Script
+from app.services.compliance_guardrails import load_guardrails_summary_for_prompt
+from app.services.llm_client import chat_text, is_live_llm_enabled, synthesize_speech_wav
 from app.services.script_engine import (
     build_srt_and_audio_segments,
     estimate_speech_duration_sec,
@@ -50,6 +52,7 @@ def _serialize_script(s: Script) -> dict:
         "risk_hits": s.risk_hits_json,
         "estimated_duration_sec": estimate_speech_duration_sec(active_text),
         "tts_audio_key": s.tts_audio_key,
+        "tts_audio_url": storage.generate_preview_url(s.tts_audio_key) if s.tts_audio_key else None,
         "subtitle_srt_key": s.subtitle_srt_key,
         "subtitle_srt_url": storage.generate_preview_url(s.subtitle_srt_key) if s.subtitle_srt_key else None,
         "status": s.status,
@@ -89,6 +92,7 @@ async def generate_script(
         if fw is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="所选框架不存在")
 
+    llm_model_used = "mock:template"
     if payload.custom_raw_text:
         raw_text = payload.custom_raw_text
         segments = []
@@ -100,6 +104,24 @@ async def generate_script(
             framework=fw,
             target_duration_sec=payload.target_duration_sec,
         )
+        if is_live_llm_enabled():
+            guardrails = await load_guardrails_summary_for_prompt(db, current_user.team_id, top_n=5)
+            target_chars = int(payload.target_duration_sec * 4.0)
+            sys_s = (
+                "你是大健康与电商短视频金牌口播编导。请输出适合 100s–180s 口播的 7 段（01–07）完整带货口播脚本，"
+                "自然流畅有转化力，严禁出现“根治/治愈/绝对有效/20年顽固/深圳一女子”等腾讯广告违规词。"
+            )
+            usr_s = (
+                f"产品：{payload.product_name}\n卖点：{payload.selling_points or '温和好用、日常便捷'}\n"
+                f"人群：{payload.target_audience or '有日常养护需求的用户'}\n"
+                f"参考框架：{fw.slots_definition if fw else '01痛点 02危害 03方案 04对比 05演示 06体验背书 07促单'}\n"
+                f"目标字数：约 {target_chars} 字（务必在 420–680 字之间以保证 100s–180s 口播时长）。\n"
+                f"必须避开的合规红线：{'；'.join(guardrails[:4])}"
+            )
+            live_text, meta = await chat_text(sys_s, usr_s, temperature=0.5, max_tokens=1500)
+            if live_text and len(live_text) >= 200:
+                raw_text = live_text
+                llm_model_used = f"dashscope:{meta.get('model', 'qwen-plus')}"
 
     risk_report = await run_two_layer_risk_rewrite(db, current_user.team_id, raw_text)
 
@@ -122,6 +144,7 @@ async def generate_script(
     data["segments"] = segments
     data["duration_ok"] = risk_report["duration_ok"]
     data["duration_warning"] = risk_report["duration_warning"]
+    data["llm_model_used"] = llm_model_used
     return data
 
 
@@ -202,8 +225,14 @@ async def synthesize_script_audio_and_srt(
     audio_key = f"team_{current_user.team_id}/audio/script_{script.id}_{uuid.uuid4().hex[:8]}.wav"
 
     storage.put_bytes(srt_key, srt_content.encode("utf-8"), content_type="text/plain; charset=utf-8")
-    # Placeholder master audio header in mock mode until TTS API key is configured
-    storage.put_bytes(audio_key, b"MOCK_MASTER_AUDIO_PLACEHOLDER", content_type="audio/wav")
+
+    tts_bytes, tts_meta = await synthesize_speech_wav(text_to_use)
+    if tts_bytes:
+        storage.put_bytes(audio_key, tts_bytes, content_type="audio/wav")
+        tts_provider_used = f"dashscope:{tts_meta.get('model', 'qwen3-tts-flash')}"
+    else:
+        storage.put_bytes(audio_key, b"MOCK_MASTER_AUDIO_PLACEHOLDER", content_type="audio/wav")
+        tts_provider_used = "mock:placeholder"
 
     script.subtitle_srt_key = srt_key
     script.tts_audio_key = audio_key
@@ -213,6 +242,8 @@ async def synthesize_script_audio_and_srt(
 
     return {
         "script": _serialize_script(script),
+        "tts_provider_used": tts_provider_used,
+        "tts_meta": tts_meta,
         "total_duration_sec": total_sec,
         "duration_within_guard": 100.0 <= total_sec <= 180.0,
         "audio_segments": audio_segments,

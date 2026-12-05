@@ -1,11 +1,17 @@
+from pathlib import Path
+import subprocess
+import tempfile
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import require_roles
+from app.core.security import get_current_user
+from app.core.storage import storage
 from app.models.asset import Asset, AssetAnalysis
-from app.models.auth import User, UserRole
+from app.models.auth import User
 from app.schemas.api import Otc12SemanticRequest
 from app.services.analyzer import analyze_asset_once, analyze_otc12_semantic
 
@@ -18,6 +24,7 @@ def _serialize(a: AssetAnalysis, asset: Asset | None = None, reused: bool = Fals
         "asset_id": a.asset_id,
         "asset_title": asset.title if asset else None,
         "category": asset.category if asset else None,
+        "product_name": asset.product_name if asset else None,
         "status": a.status,
         "asr_text": a.asr_text,
         "segments": a.segments_json,
@@ -36,7 +43,7 @@ async def list_analyses(
     hook_type: str | None = None,
     keyword: str | None = None,
     limit: int = Query(default=30, ge=1, le=100),
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict]:
     stmt = (
@@ -58,7 +65,7 @@ async def list_analyses(
 @router.get("/{asset_id}")
 async def get_asset_analysis(
     asset_id: int,
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     res = await db.execute(
@@ -76,7 +83,7 @@ async def get_asset_analysis(
 async def run_asset_analysis(
     asset_id: int,
     force: bool = False,
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     res = await db.execute(
@@ -94,7 +101,7 @@ async def run_asset_analysis(
 async def run_otc12_semantic_analysis(
     asset_id: int,
     payload: Otc12SemanticRequest | None = None,
-    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """
@@ -117,3 +124,191 @@ async def run_otc12_semantic_analysis(
         asr_slices=raw_slices,
         force=req.force,
     )
+
+
+@router.post("/{asset_id}/segments/{slot}/split-preview")
+async def split_segment_video_and_bgm_preview(
+    asset_id: int,
+    slot: str,
+    force: bool = False,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """
+    Physically split a clicked breakdown segment [start_sec, end_sec] into TWO independent preview tracks:
+      1. Left box: split segment video clip (MP4, cached in MinIO)
+      2. Right box: separated segment audio / BGM track (MP3, cached in MinIO)
+    """
+    res = await db.execute(
+        select(AssetAnalysis, Asset)
+        .join(Asset, Asset.id == AssetAnalysis.asset_id)
+        .where(AssetAnalysis.asset_id == asset_id, AssetAnalysis.team_id == current_user.team_id)
+    )
+    row = res.first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="该素材尚未完成拆解")
+
+    analysis, asset = row
+    slot_code = slot.zfill(2)
+    seg = next((s for s in (analysis.segments_json or []) if str(s.get("slot")).zfill(2) == slot_code), None)
+    if seg is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"未找到 {slot_code} 号分镜")
+
+    start_sec = max(0.0, float(seg.get("start_sec", 0.0)))
+    end_sec = max(start_sec + 1.0, float(seg.get("end_sec", start_sec + 15.0)))
+    duration = max(1.0, end_sec - start_sec)
+
+    video_key = f"team_{current_user.team_id}/seg_preview/asset_{asset.id}_slot_{slot_code}_video.mp4"
+    audio_key = f"team_{current_user.team_id}/seg_preview/asset_{asset.id}_slot_{slot_code}_bgm.mp3"
+    safe_base = f"{asset.title[:40]}-分镜{slot_code}".replace("/", "_").replace("\\", "_")
+    v_dl_name = f"{safe_base}-纯画面.mp4"
+    a_dl_name = f"{safe_base}-BGM.mp3"
+
+    if not force and storage.object_exists(video_key):
+        has_audio = storage.object_exists(audio_key)
+        return {
+            "asset_id": asset.id,
+            "product_name": asset.product_name,
+            "slot": slot_code,
+            "title": seg.get("title"),
+            "start_sec": start_sec,
+            "end_sec": end_sec,
+            "duration_sec": round(duration, 1),
+            "video_object_key": video_key,
+            "video_url": storage.generate_preview_url(video_key),
+            "video_download_url": storage.generate_preview_url(video_key, download_filename=v_dl_name),
+            "audio_object_key": audio_key if has_audio else None,
+            "audio_url": storage.generate_preview_url(audio_key) if has_audio else None,
+            "audio_download_url": storage.generate_preview_url(audio_key, download_filename=a_dl_name) if has_audio else None,
+            "has_audio": has_audio,
+            "cached": True,
+        }
+
+    settings = get_settings()
+    work_root = Path(r"D:\AGY_Work")
+    work_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="aw_seg_split_", dir=str(work_root)) as tmp:
+        tmp_dir = Path(tmp)
+        in_path = tmp_dir / "source.mp4"
+        try:
+            storage.download_to_file(asset.object_key, str(in_path))
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"该素材在 MinIO 中暂无真实视频文件，无法物理拆分预览：{exc}",
+            ) from exc
+
+        # Clamp start_sec against actual real video duration via ffprobe so short real clips always split cleanly
+        probe = subprocess.run(
+            [
+                settings.ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(in_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        real_dur = None
+        if probe.returncode == 0 and probe.stdout.strip():
+            try:
+                real_dur = float(probe.stdout.strip())
+            except ValueError:
+                real_dur = None
+
+        eff_start = start_sec
+        eff_dur = duration
+        if real_dur is not None and real_dur > 0:
+            if eff_start >= real_dur:
+                # Proportionally map slot index into real video duration if metadata duration differed
+                slot_idx = max(0, min(6, int(slot_code) - 1)) if slot_code.isdigit() else 0
+                seg_step = real_dur / 7.0
+                eff_start = round(slot_idx * seg_step, 2)
+                eff_dur = max(1.0, round(seg_step, 2))
+            else:
+                eff_dur = max(1.0, min(duration, real_dur - eff_start))
+
+        out_video = tmp_dir / "segment.mp4"
+        out_audio = tmp_dir / "segment_bgm.mp3"
+
+        # 1. Cut pure visual segment clip (no audio track -an so video & BGM are truly separated!)
+        v_proc = subprocess.run(
+            [
+                settings.ffmpeg_bin,
+                "-y",
+                "-ss",
+                f"{eff_start:.2f}",
+                "-t",
+                f"{eff_dur:.2f}",
+                "-i",
+                str(in_path),
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "24",
+                "-movflags",
+                "+faststart",
+                str(out_video),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if v_proc.returncode != 0 or not out_video.exists() or out_video.stat().st_size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"FFmpeg 拆分分镜画面失败：{v_proc.stderr[-300:]}",
+            )
+        storage.upload_file(str(out_video), video_key, content_type="video/mp4")
+
+        # 2. Extract separated audio/BGM track for this exact segment
+        a_proc = subprocess.run(
+            [
+                settings.ffmpeg_bin,
+                "-y",
+                "-ss",
+                f"{eff_start:.2f}",
+                "-t",
+                f"{eff_dur:.2f}",
+                "-i",
+                str(in_path),
+                "-vn",
+                "-acodec",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                str(out_audio),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        has_audio = a_proc.returncode == 0 and out_audio.exists() and out_audio.stat().st_size > 128
+        if has_audio:
+            storage.upload_file(str(out_audio), audio_key, content_type="audio/mpeg")
+
+    return {
+        "asset_id": asset.id,
+        "product_name": asset.product_name,
+        "slot": slot_code,
+        "title": seg.get("title"),
+        "start_sec": round(eff_start, 1),
+        "end_sec": round(eff_start + eff_dur, 1),
+        "duration_sec": round(eff_dur, 1),
+        "video_object_key": video_key,
+        "video_url": storage.generate_preview_url(video_key),
+        "video_download_url": storage.generate_preview_url(video_key, download_filename=v_dl_name),
+        "audio_object_key": audio_key if has_audio else None,
+        "audio_url": storage.generate_preview_url(audio_key) if has_audio else None,
+        "audio_download_url": storage.generate_preview_url(audio_key, download_filename=a_dl_name) if has_audio else None,
+        "has_audio": has_audio,
+        "cached": False,
+    }

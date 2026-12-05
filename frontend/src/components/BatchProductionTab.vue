@@ -31,6 +31,31 @@
 
         <!-- Phase 6A: 自由乱序排列（ABC/BAC/CBA/ABCD）+ 强制多元素差异变化 + 「完全不同」模式 -->
         <div v-if="batchForm.batch_type === 'permutation_diff_remix'" class="slot-box perm-box">
+          <!-- 同产品强锁 + 来源切换（拆解知识库分镜 / NAS 同名产品片段） -->
+          <div class="product-lock-bar">
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+              <span style="font-size: 13px; font-weight: 600; color: #92400e">锁定混剪产品（强一致）：</span>
+              <el-select
+                v-model="selectedProduct"
+                placeholder="请先锁定 1 个产品"
+                filterable
+                size="small"
+                style="width: 220px"
+                @change="onProductChange"
+              >
+                <el-option v-for="p in productList" :key="p" :label="p" :value="p" />
+              </el-select>
+              <el-radio-group v-model="clipSourceFilter" size="small">
+                <el-radio-button value="all">全部同品 ({{ filteredClipAssets.length }})</el-radio-button>
+                <el-radio-button value="breakdown_split">拆解知识库分镜</el-radio-button>
+                <el-radio-button value="nas_import">NAS 同名片段</el-radio-button>
+              </el-radio-group>
+            </div>
+            <el-button size="small" type="success" plain @click="openNasScanner">
+              从 NAS 导入同名产品片段
+            </el-button>
+          </div>
+
           <div class="slot-head">
             <span>
               <strong>自由排列 + 多元素差异混剪</strong>（A–G 候选片段在 90s–180s 内随机排列，严禁原片直接裸拼）
@@ -52,20 +77,33 @@
 
           <el-row :gutter="12" style="margin-bottom: 8px">
             <el-col :span="14">
-              <div class="slot-label">选择候选片段池（自动按 A/B/C/D/E/F/G 编号，至少选 3 个同产品片段）</div>
+              <div class="slot-label">
+                同产品候选片段池（当前锁定：<strong>{{ selectedProduct || "未选择产品" }}</strong>，仅显示该产品拆解分镜与 NAS 片段）
+              </div>
               <el-select
                 v-model="permForm.candidate_asset_ids"
                 multiple
                 filterable
-                placeholder="选择 A–G 候选片段（例如 15s–30s 实拍片段）"
+                :placeholder="selectedProduct ? `从【${selectedProduct}】同品池中选择 ≥3 个片段（悬停预览）` : '请先在上方锁定目标产品'"
                 style="width: 100%"
+                @visible-change="onBatchDropdownToggle"
               >
                 <el-option
-                  v-for="a in clipAssets"
+                  v-for="a in filteredClipAssets"
                   :key="a.id"
-                  :label="`#${a.id} [${a.product_name || '未标品'}] ${a.title} (${a.duration_sec ?? '?'}s)`"
+                  :label="`#${a.id} [${clipSourceLabel(a)}] ${a.title} (${a.duration_sec ?? '?'}s)`"
                   :value="a.id"
-                />
+                >
+                  <div class="batch-opt-row" @mouseenter="onBatchHoverAsset(a, $event)" @mouseleave="scheduleBatchHide">
+                    <span>
+                      <el-tag size="small" :type="a.tags?.source === 'breakdown_split' ? 'warning' : a.tags?.source === 'nas_import' ? 'success' : 'info'" effect="plain" style="margin-right: 4px">
+                        {{ clipSourceLabel(a) }}
+                      </el-tag>
+                      #{{ a.id }} {{ a.title }}
+                    </span>
+                    <span style="font-size: 11px; color: #94a3b8">{{ a.duration_sec ?? "?" }}s</span>
+                  </div>
+                </el-option>
               </el-select>
             </el-col>
             <el-col :span="5">
@@ -143,7 +181,7 @@
                 style="width: 100%"
               >
                 <el-option
-                  v-for="a in clipAssets"
+                  v-for="a in filteredClipAssets"
                   :key="a.id"
                   :label="`#${a.id} [${a.product_name || '未标品'}] ${a.title} (${a.duration_sec ?? '?'}s)`"
                   :value="a.id"
@@ -297,13 +335,68 @@
     <el-dialog v-model="previewDialog" title="成片在线流式预览" width="640px" @closed="previewUrl = ''">
       <video v-if="previewUrl" :src="previewUrl" controls style="width: 100%; max-height: 460px; background: #000" />
     </el-dialog>
+
+    <!-- NAS 同名产品片段扫描与一键导入弹窗 -->
+    <el-dialog v-model="nasDialog" :title="`从 NAS 扫描同名产品片段 · ${selectedProduct || '全部'}`" width="680px">
+      <div v-if="nasScan" style="margin-bottom: 10px; font-size: 12px; color: #475569">
+        扫描目录：{{ nasScan.scanned_roots?.join(" / ") || "暂未检测到挂载目录" }}
+        <span v-if="nasScan.fallback_to_all" style="color: #d97706">（未精确匹配到该产品名，已列出目录下可用视频供选择导入）</span>
+      </div>
+      <el-table :data="nasScan?.items || []" size="small" max-height="360">
+        <el-table-column prop="filename" label="文件名" min-width="200" show-overflow-tooltip />
+        <el-table-column prop="relative_path" label="NAS 相对路径" min-width="180" show-overflow-tooltip />
+        <el-table-column prop="size_mb" label="大小(MB)" width="85" />
+        <el-table-column label="操作" width="120">
+          <template #default="{ row }">
+            <el-button
+              size="small"
+              type="primary"
+              :loading="nasImportingPath === row.file_path"
+              @click="importNasClip(row)"
+            >
+              导入同品池
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
+
+    <Teleport to="body">
+      <div
+        v-if="batchHover.visible && batchHover.asset"
+        class="hover-preview-card"
+        :style="{ top: `${batchHover.top}px`, left: `${batchHover.left}px` }"
+        @mouseenter="cancelBatchHide"
+        @mouseleave="scheduleBatchHide"
+      >
+        <div class="hover-preview-title">#{{ batchHover.asset.id }} · {{ batchHover.asset.title }}</div>
+        <div class="hover-preview-meta">
+          产品：{{ batchHover.asset.product_name || "未标品" }} · 时长：{{ batchHover.asset.duration_sec ?? "?" }}s
+        </div>
+        <video
+          v-if="batchHover.url"
+          :key="batchHover.url"
+          :src="batchHover.url"
+          autoplay
+          muted
+          loop
+          playsinline
+          controls
+          class="hover-preview-video"
+        />
+        <div v-else class="hover-preview-loading">正在加载视频预览...</div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { apiRequest } from "../api/client";
+import { useAssetHoverPreview } from "../composables/useAssetHoverPreview";
+
+const props = defineProps<{ presetProduct?: string | null }>();
 
 const SLOTS = ["01", "02", "03", "04", "05", "06", "07"] as const;
 
@@ -312,14 +405,88 @@ const retrying = ref(false);
 const batches = ref<any[]>([]);
 const detail = ref<any | null>(null);
 const clipAssets = ref<any[]>([]);
+const productList = ref<string[]>([]);
+const selectedProduct = ref("");
+const clipSourceFilter = ref<"all" | "breakdown_split" | "nas_import">("all");
+const nasDialog = ref(false);
+const nasScan = ref<any | null>(null);
+const nasImportingPath = ref("");
 const bgmTracks = ref<any[]>([]);
 const preflight = ref<any | null>(null);
 const permPlan = ref<any | null>(null);
+
+const filteredClipAssets = computed(() => {
+  return clipAssets.value.filter((a) => {
+    if (selectedProduct.value && (a.product_name || "").trim() !== selectedProduct.value) {
+      return false;
+    }
+    if (clipSourceFilter.value === "breakdown_split") {
+      return a.tags?.source === "breakdown_split";
+    }
+    if (clipSourceFilter.value === "nas_import") {
+      return a.tags?.source === "nas_import";
+    }
+    return true;
+  });
+});
+
+function clipSourceLabel(a: any): string {
+  if (a.tags?.source === "breakdown_split") return "拆解分镜";
+  if (a.tags?.source === "nas_import") return "NAS导入";
+  return a.product_name || "同品片段";
+}
+
+function onProductChange() {
+  permForm.candidate_asset_ids = [];
+  permPlan.value = null;
+  for (const s of SLOTS) {
+    slotPools[s] = [];
+  }
+}
+
+async function openNasScanner() {
+  nasDialog.value = true;
+  const q = selectedProduct.value ? `?product_name=${encodeURIComponent(selectedProduct.value)}` : "";
+  nasScan.value = await apiRequest<any>(`/assets/nas-product-clips${q}`);
+}
+
+async function importNasClip(row: any) {
+  const targetProd = selectedProduct.value || productList.value[0] || "默认产品";
+  nasImportingPath.value = row.file_path;
+  try {
+    const created = await apiRequest<any>("/assets/nas-import-clip", {
+      method: "POST",
+      body: JSON.stringify({
+        file_path: row.file_path,
+        product_name: targetProd,
+        title: row.filename.replace(/\.[^/.]+$/, ""),
+      }),
+    });
+    ElMessage.success(`已从 NAS 导入 #${created.id} 至【${targetProd}】同品池`);
+    await loadAll();
+    selectedProduct.value = targetProd;
+    if (!permForm.candidate_asset_ids.includes(created.id)) {
+      permForm.candidate_asset_ids.push(created.id);
+    }
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "NAS 导入失败");
+  } finally {
+    nasImportingPath.value = "";
+  }
+}
 
 const dlDialog = ref(false);
 const manifest = ref<any | null>(null);
 const previewDialog = ref(false);
 const previewUrl = ref("");
+
+const {
+  hover: batchHover,
+  cancelHide: cancelBatchHide,
+  scheduleHide: scheduleBatchHide,
+  onDropdownToggle: onBatchDropdownToggle,
+  onHoverAsset: onBatchHoverAsset,
+} = useAssetHoverPreview("right");
 
 const slotPools = reactive<Record<string, number[]>>({
   "01": [], "02": [], "03": [], "04": [], "05": [], "06": [], "07": [],
@@ -347,19 +514,36 @@ const batchForm = reactive({
   simulate_one_failure: false,
 });
 
-async function loadAll() {
-  const [bList, aRes, bgms] = await Promise.all([
+async function loadAll(lockProduct?: string | null) {
+  const [bList, aRes, bgms, prods] = await Promise.all([
     apiRequest<any[]>("/batches"),
     apiRequest<{ items: any[] }>("/assets?page_size=100"),
     apiRequest<any[]>("/bgm"),
+    apiRequest<string[]>("/assets/products"),
   ]);
   batches.value = bList;
   clipAssets.value = aRes.items;
   bgmTracks.value = bgms;
+  productList.value = prods;
+  const preferred = (lockProduct || props.presetProduct || "").trim();
+  if (preferred && prods.includes(preferred)) {
+    selectedProduct.value = preferred;
+  } else if (!selectedProduct.value && prods.length > 0) {
+    selectedProduct.value = prods[0];
+  }
   if (!detail.value && batches.value.length > 0) {
     await selectBatch(batches.value[0]);
   }
 }
+
+watch(
+  () => props.presetProduct,
+  (val) => {
+    if (val && productList.value.includes(val)) {
+      selectedProduct.value = val;
+    }
+  }
+);
 
 async function selectBatch(row: any | null) {
   if (!row) return;
@@ -497,7 +681,8 @@ function openPreview(url: string) {
   previewDialog.value = true;
 }
 
-onMounted(loadAll);
+onMounted(() => loadAll());
+defineExpose({ reload: loadAll });
 </script>
 
 <style scoped>
@@ -535,6 +720,16 @@ onMounted(loadAll);
   background: #fffbeb;
   border-color: #fde68a;
 }
+.product-lock-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px dashed #fcd34d;
+}
 .perm-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -570,5 +765,12 @@ onMounted(loadAll);
   background: #f8fafc;
   padding: 6px;
   border-radius: 4px;
+}
+.batch-opt-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
 }
 </style>

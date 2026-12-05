@@ -49,14 +49,7 @@ async def test_viral_breakdown_parse_once_reuse_forever_and_rbac(client: AsyncCl
     asset_id = a_res.json()["id"]
 
     try:
-        # Editor cannot trigger or view operator breakdown knowledge base
-        ed_try = await client.post(
-            f"/api/v1/analyses/{asset_id}/run",
-            headers={"Authorization": f"Bearer {ed_token}"},
-        )
-        assert ed_try.status_code == 403
-
-        # First run -> freshly parsed
+        # First run by operator -> freshly parsed
         r1 = await client.post(
             f"/api/v1/analyses/{asset_id}/run",
             headers={"Authorization": f"Bearer {op_token}"},
@@ -67,10 +60,10 @@ async def test_viral_breakdown_parse_once_reuse_forever_and_rbac(client: AsyncCl
         assert len(body1["segments"]) == 7
         assert len(body1["highlights"]["timeline"]) == 7
 
-        # Second run -> reused from DB cache (0 token cost)
+        # Second run -> reused from DB cache (0 token cost), and editors can also access breakdown KB!
         r2 = await client.post(
             f"/api/v1/analyses/{asset_id}/run",
-            headers={"Authorization": f"Bearer {op_token}"},
+            headers={"Authorization": f"Bearer {ed_token}"},
         )
         assert r2.status_code == 200
         assert r2.json()["reused_from_cache"] is True

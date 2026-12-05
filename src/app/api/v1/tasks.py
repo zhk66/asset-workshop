@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -7,7 +7,7 @@ from app.core.security import get_current_user, require_roles
 from app.models.asset import Asset
 from app.models.auth import User, UserRole
 from app.models.task import AssetClaim, Task
-from app.schemas.api import TaskCreateRequest, TaskOut, TaskSubmitOutputRequest
+from app.schemas.api import TaskCreateRequest, TaskOut, TaskSubmitOutputRequest, TaskUpdateRequest
 from app.services.claim_lock import claim_task_with_idempotent_lock, release_task_claim
 from app.services.compliance_guardrails import load_guardrails_summary_for_prompt
 from app.services.prompt_templates import generate_batch_prompts
@@ -61,22 +61,61 @@ async def list_tasks(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[TaskOut]:
+    # Fetch tasks where current user holds an active or completed claim (for multi-editor open pool!)
+    my_claims_res = await db.execute(
+        select(AssetClaim.task_id, AssetClaim.status).where(
+            AssetClaim.team_id == current_user.team_id,
+            AssetClaim.user_id == current_user.id,
+            AssetClaim.status.in_(("active", "completed")),
+        )
+    )
+    my_claim_status: dict[int, str] = {}
+    for tid, st in my_claims_res.all():
+        if tid is not None:
+            # Prefer 'active' if user has multiple historical records
+            if my_claim_status.get(tid) != "active":
+                my_claim_status[int(tid)] = st
+
+    my_claimed_task_ids = list(my_claim_status.keys())
+
     stmt = select(Task).where(Task.team_id == current_user.team_id)
     if scope == "mine":
-        stmt = stmt.where(Task.assigned_to == current_user.id)
+        if my_claimed_task_ids:
+            stmt = stmt.where(or_(Task.assigned_to == current_user.id, Task.id.in_(my_claimed_task_ids)))
+        else:
+            stmt = stmt.where(Task.assigned_to == current_user.id)
     elif scope == "open_pool":
-        stmt = stmt.where(Task.task_mode == "open", Task.status == "open")
+        # Open-pool tasks stay visible in the hall while concurrent seats remain (< max_concurrent_claims)!
+        stmt = stmt.where(Task.task_mode == "open", Task.status.in_(("open", "in_progress")))
     elif current_user.role == UserRole.EDITOR.value:
-        # Editors may only view their own tasks or open-pool tasks, never others' private assignments
-        stmt = stmt.where(
-            or_(
-                Task.assigned_to == current_user.id,
-                (Task.task_mode == "open") & (Task.status == "open"),
-            )
-        )
+        conds = [
+            Task.assigned_to == current_user.id,
+            (Task.task_mode == "open") & (Task.status.in_(("open", "in_progress"))),
+        ]
+        if my_claimed_task_ids:
+            conds.append(Task.id.in_(my_claimed_task_ids))
+        stmt = stmt.where(or_(*conds))
+
     stmt = stmt.order_by(Task.priority_stars.desc(), Task.created_at.desc(), Task.id.desc()).limit(100)
     tasks = (await db.execute(stmt)).scalars().all()
-    return await _enrich_tasks(db, list(tasks))
+    enriched = await _enrich_tasks(db, list(tasks))
+
+    if scope == "open_pool":
+        # Hide tasks that THIS user is already actively working on (they live in '我的任务'),
+        # while keeping tasks with remaining seats visible for OTHER editors (e.g. 1/2 -> still claimable!)
+        enriched = [
+            t for t in enriched
+            if my_claim_status.get(t.id) != "active"
+        ]
+    elif scope == "mine":
+        # Reflect per-editor personal status accurately when sharing an open-pool task
+        for t in enriched:
+            cst = my_claim_status.get(t.id)
+            if cst == "active":
+                t.status = "in_progress"
+            elif cst == "completed":
+                t.status = "submitted"
+    return enriched
 
 
 @router.post("", response_model=TaskOut, status_code=status.HTTP_201_CREATED)
@@ -138,6 +177,73 @@ async def create_task(
     await db.refresh(task)
     enriched = await _enrich_tasks(db, [task])
     return enriched[0]
+
+
+@router.patch("/{task_id}", response_model=TaskOut)
+async def update_task(
+    task_id: int,
+    payload: TaskUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TaskOut:
+    """Only admin & operator may modify tasks; others receive explicit 403 权限不足."""
+    if current_user.role not in (UserRole.ADMIN.value, UserRole.OPERATOR.value):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="权限不足：仅运营主管和投放运营可修改任务",
+        )
+
+    res = await db.execute(
+        select(Task).where(Task.id == task_id, Task.team_id == current_user.team_id)
+    )
+    task = res.scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
+
+    if payload.title is not None:
+        task.title = payload.title.strip()
+    if payload.description is not None:
+        task.description = payload.description
+    if payload.priority_stars is not None:
+        task.priority_stars = payload.priority_stars
+    if payload.production_mode is not None:
+        task.production_mode = payload.production_mode
+    if payload.task_mode is not None:
+        task.task_mode = payload.task_mode
+        if payload.task_mode == "open":
+            task.assigned_to = None
+    if payload.assigned_to is not None and task.task_mode == "assigned":
+        task.assigned_to = payload.assigned_to
+
+    await db.commit()
+    await db.refresh(task)
+    enriched = await _enrich_tasks(db, [task])
+    return enriched[0]
+
+
+@router.delete("/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_task(
+    task_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """Only admin & operator may delete tasks; others receive explicit 403 权限不足."""
+    if current_user.role not in (UserRole.ADMIN.value, UserRole.OPERATOR.value):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="权限不足：仅运营主管和投放运营可删除任务",
+        )
+
+    res = await db.execute(
+        select(Task).where(Task.id == task_id, Task.team_id == current_user.team_id)
+    )
+    task = res.scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
+
+    await db.execute(delete(AssetClaim).where(AssetClaim.task_id == task.id))
+    await db.delete(task)
+    await db.commit()
 
 
 @router.post("/{task_id}/claim", response_model=TaskOut)
