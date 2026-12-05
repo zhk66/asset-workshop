@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     tencent_ads_webhook_secret: str = "aw-tencent-webhook-dev-secret"
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
+    local_gpu_enabled: bool = True
+    local_models_dir: str = r"D:\AGY_Work\models"
+    whisper_model_size: str = "small"
+    demucs_model: str = "htdemucs"
 
 
 @lru_cache

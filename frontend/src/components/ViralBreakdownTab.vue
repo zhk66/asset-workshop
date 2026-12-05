@@ -183,7 +183,50 @@
                     <span>正在独立提取该分镜音频/BGM...</span>
                   </div>
                   <div v-else-if="segSplit?.audio_url" class="bgm-preview-body">
+                    <div class="stem-label">分镜原音轨（含口播 + BGM）</div>
                     <audio :src="segSplit.audio_url" controls style="width: 100%" />
+
+                    <div style="margin-top: 6px; display: flex; align-items: center; justify-content: space-between">
+                      <el-button
+                        size="small"
+                        type="warning"
+                        plain
+                        :loading="stemSeparating"
+                        @click="runDemucsStemSplit"
+                      >
+                        {{ segSplit.has_separated_stems ? "重新 GPU 分离纯人声 / 纯 BGM" : "本机 GPU 免费分离：纯人声 + 纯 BGM" }}
+                      </el-button>
+                      <span v-if="segSplit.separation_provider" style="font-size: 11px; color: #16a34a">
+                        {{ segSplit.separation_provider }}
+                      </span>
+                    </div>
+
+                    <div v-if="segSplit.has_separated_stems" class="stems-box">
+                      <div class="stem-row">
+                        <div class="stem-head">
+                          <span class="stem-label">🎤 纯人声口播（已去除 BGM）</span>
+                          <a v-if="segSplit.vocals_download_url" :href="segSplit.vocals_download_url" download class="split-dl-btn">
+                            下载纯人声
+                          </a>
+                        </div>
+                        <audio :src="segSplit.vocals_url" controls style="width: 100%; height: 32px" />
+                      </div>
+                      <div class="stem-row">
+                        <div class="stem-head">
+                          <span class="stem-label">🎵 纯 BGM 伴奏（已去除人声）</span>
+                          <div style="display: flex; gap: 6px; align-items: center">
+                            <a v-if="segSplit.bgm_only_download_url" :href="segSplit.bgm_only_download_url" download class="split-dl-btn">
+                              下载纯 BGM
+                            </a>
+                            <el-button size="small" type="success" link :loading="savingSplitBgm" @click="savePureBgmToLib">
+                              存纯 BGM
+                            </el-button>
+                          </div>
+                        </div>
+                        <audio :src="segSplit.bgm_only_url" controls style="width: 100%; height: 32px" />
+                      </div>
+                    </div>
+
                     <div class="split-meta">
                       已与左侧画面物理分离（MP3）· 存库后自动挂在素材库该视频的展开三角下，随时试听下载
                     </div>
@@ -287,6 +330,7 @@ let chartResizeObserver: ResizeObserver | null = null;
 // Split segment video + BGM preview state (图4)
 const segSplit = ref<any | null>(null);
 const segSplitLoading = ref(false);
+const stemSeparating = ref(false);
 const segSplitError = ref("");
 const savingSplitClip = ref(false);
 const savingSplitBgm = ref(false);
@@ -385,6 +429,49 @@ async function saveSplitClipToAssets() {
     ElMessage.error(err?.detail || "入库失败");
   } finally {
     savingSplitClip.value = false;
+  }
+}
+
+async function runDemucsStemSplit() {
+  if (!current.value || !activeSeg.value) return;
+  stemSeparating.value = true;
+  try {
+    const slot = activeSeg.value.slot;
+    const res = await apiRequest<any>(
+      `/analyses/${current.value.asset_id}/segments/${slot}/split-preview?separate_vocals_bgm=true`,
+      { method: "POST" }
+    );
+    splitCache.set(`${current.value.asset_id}:${slot}`, res);
+    segSplit.value = res;
+    ElMessage.success("本机 GPU Demucs 三轨分离完成：已生成纯人声 + 纯 BGM 伴奏！");
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "GPU 人声/BGM 分离失败");
+  } finally {
+    stemSeparating.value = false;
+  }
+}
+
+async function savePureBgmToLib() {
+  if (!current.value || !segSplit.value || !segSplit.value.bgm_only_object_key) return;
+  savingSplitBgm.value = true;
+  try {
+    const created = await apiRequest<{ id: number }>("/bgm", {
+      method: "POST",
+      body: JSON.stringify({
+        title: `${current.value.asset_title}-分镜${segSplit.value.slot}纯BGM`,
+        object_key: segSplit.value.bgm_only_object_key,
+        video_type: "痛点养护",
+        mood: `GPU去人声纯BGM 分镜${segSplit.value.slot} [asset:${current.value.asset_id}]`,
+        duration_sec: segSplit.value.duration_sec,
+      }),
+    });
+    savedBgmId.value = created.id;
+    emit("bgm-saved");
+    ElMessage.success(`已保存纯 BGM 伴奏 #${created.id}（在素材库展开该视频即可试听下载）`);
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "保存纯 BGM 失败");
+  } finally {
+    savingSplitBgm.value = false;
   }
 }
 
@@ -782,5 +869,30 @@ defineExpose({ reload: loadList });
 }
 .split-dl-btn:hover {
   background: #dbeafe;
+}
+.stem-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+}
+.stems-box {
+  margin-top: 8px;
+  padding: 8px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stem-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.stem-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
 }
 </style>

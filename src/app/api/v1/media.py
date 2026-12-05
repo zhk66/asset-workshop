@@ -1,15 +1,26 @@
+import asyncio
+from pathlib import Path
+import subprocess
+import tempfile
 from typing import Literal
+import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
 from app.core.storage import storage
 from app.models.asset import Asset, BgmTrack
 from app.models.auth import User, UserRole
+from app.services.local_gpu_audio import (
+    get_local_gpu_capabilities,
+    separate_vocals_and_bgm,
+    transcribe_video_to_asr_slices,
+)
 from app.services.media_ffmpeg import (
     clip_segment_from_asset,
     concat_assets_to_finished,
@@ -240,4 +251,116 @@ async def api_repair_rejected_video(
             "preview_url": storage.generate_preview_url(asset.object_key),
         },
         "repair_report": report,
+    }
+
+
+@router.get("/gpu-status")
+async def api_local_gpu_status(
+    _current_user: User = Depends(get_current_user),
+) -> dict:
+    """Report local RTX 3060 CUDA, Faster-Whisper ASR, and Demucs vocal/BGM separation readiness."""
+    return get_local_gpu_capabilities()
+
+
+class AssetIdRequest(BaseModel):
+    asset_id: int
+
+
+@router.post("/transcribe-asr")
+async def api_transcribe_asset_local_asr(
+    payload: AssetIdRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Run local FREE Faster-Whisper ASR on an uploaded video asset -> verbatim Chinese + atomic slices."""
+    res = await db.execute(
+        select(Asset).where(Asset.id == payload.asset_id, Asset.team_id == current_user.team_id)
+    )
+    asset = res.scalar_one_or_none()
+    if asset is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="素材不存在")
+
+    work_root = Path(r"D:\AGY_Work")
+    work_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="aw_api_asr_", dir=str(work_root)) as tmp:
+        in_path = Path(tmp) / "src.mp4"
+        try:
+            storage.download_to_file(asset.object_key, str(in_path))
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"拉取源视频失败：{exc}") from exc
+        try:
+            asr = await asyncio.to_thread(transcribe_video_to_asr_slices, in_path)
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+    return {"asset_id": asset.id, "asset_title": asset.title, **asr}
+
+
+@router.post("/separate-tracks")
+async def api_separate_asset_three_tracks(
+    payload: AssetIdRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """
+    Local FREE 3-track separation on an uploaded video asset:
+      1. Pure muted video clip (MP4 `-an`)
+      2. Pure vocal speech (MP3 via Demucs `htdemucs`)
+      3. Pure BGM accompaniment (MP3 via Demucs `htdemucs`)
+    """
+    res = await db.execute(
+        select(Asset).where(Asset.id == payload.asset_id, Asset.team_id == current_user.team_id)
+    )
+    asset = res.scalar_one_or_none()
+    if asset is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="素材不存在")
+
+    settings = get_settings()
+    uid = uuid.uuid4().hex[:8]
+    work_root = Path(r"D:\AGY_Work")
+    work_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="aw_api_sep_", dir=str(work_root)) as tmp:
+        tmp_dir = Path(tmp)
+        in_path = tmp_dir / "src.mp4"
+        try:
+            storage.download_to_file(asset.object_key, str(in_path))
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"拉取源视频失败：{exc}") from exc
+
+        muted_mp4 = tmp_dir / "muted.mp4"
+        vp = subprocess.run(
+            [settings.ffmpeg_bin, "-y", "-i", str(in_path), "-an", "-c:v", "copy", str(muted_mp4)],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if vp.returncode != 0 or not muted_mp4.exists():
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="提取纯画面失败")
+
+        try:
+            sep = await asyncio.to_thread(separate_vocals_and_bgm, in_path, tmp_dir / "stems")
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+
+        v_key = f"team_{current_user.team_id}/stems/asset_{asset.id}_{uid}_video.mp4"
+        voc_key = f"team_{current_user.team_id}/stems/asset_{asset.id}_{uid}_vocals.mp3"
+        bgm_key = f"team_{current_user.team_id}/stems/asset_{asset.id}_{uid}_bgm.mp3"
+        storage.upload_file(str(muted_mp4), v_key, content_type="video/mp4")
+        storage.upload_file(str(sep["vocals_mp3"]), voc_key, content_type="audio/mpeg")
+        storage.upload_file(str(sep["bgm_mp3"]), bgm_key, content_type="audio/mpeg")
+
+    safe = asset.title[:35].replace("/", "_").replace("\\", "_")
+    return {
+        "asset_id": asset.id,
+        "provider": sep["provider"],
+        "device": sep["device"],
+        "elapsed_sec": sep["elapsed_sec"],
+        "video_object_key": v_key,
+        "video_url": storage.generate_preview_url(v_key),
+        "video_download_url": storage.generate_preview_url(v_key, download_filename=f"{safe}-纯画面.mp4"),
+        "vocals_object_key": voc_key,
+        "vocals_url": storage.generate_preview_url(voc_key),
+        "vocals_download_url": storage.generate_preview_url(voc_key, download_filename=f"{safe}-纯人声.mp3"),
+        "bgm_object_key": bgm_key,
+        "bgm_url": storage.generate_preview_url(bgm_key),
+        "bgm_download_url": storage.generate_preview_url(bgm_key, download_filename=f"{safe}-纯BGM.mp3"),
     }

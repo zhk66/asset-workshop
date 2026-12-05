@@ -1,3 +1,7 @@
+import asyncio
+from pathlib import Path
+import tempfile
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,6 +14,7 @@ from app.services.llm_client import (
     extract_video_keyframes_b64,
     is_live_llm_enabled,
 )
+from app.services.local_gpu_audio import transcribe_video_to_asr_slices
 
 
 async def analyze_asset_once(
@@ -112,9 +117,27 @@ async def analyze_asset_once(
         f"mock:{settings.vision_model}" if settings.llm_provider == "mock" else settings.vision_model
     )
     token_usage: dict = {}
+    real_asr_slices: list[dict] = []
+    asr_provider_used: str | None = None
 
     if is_live_llm_enabled():
         video_bytes = storage.get_bytes_if_exists(asset.object_key)
+        # 1. Run FREE local RTX 3060 Faster-Whisper ASR when real video bytes exist
+        if video_bytes and settings.local_gpu_enabled:
+            try:
+                work_root = Path(r"D:\AGY_Work")
+                work_root.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix="aw_an_asr_", dir=str(work_root)) as tmp:
+                    vp = Path(tmp) / "src.mp4"
+                    vp.write_bytes(video_bytes)
+                    asr_res = await asyncio.to_thread(transcribe_video_to_asr_slices, vp)
+                    if asr_res.get("full_text"):
+                        asr_text = asr_res["full_text"]
+                        real_asr_slices = asr_res.get("slices") or []
+                        asr_provider_used = asr_res.get("provider")
+            except Exception:
+                pass
+
         frames_b64 = extract_video_keyframes_b64(video_bytes, max_frames=4) if video_bytes else []
         sys_p = (
             "你是大健康/快消信息流爆款视频拆解专家。请仅返回严格 JSON 对象（不要任何多余文字），包含字段：\n"
@@ -125,6 +148,7 @@ async def analyze_asset_once(
         usr_p = (
             f"请拆解素材《{asset.title}》（产品：{asset.product_name or '大健康产品'}，品类：{asset.category or '大健康'}，"
             f"总长：{total_dur:.0f}秒），按 01–07 槽位（{slot_names}）给出实战策略、拍摄执行要点与画面建议。"
+            + (f"\n原片真实口播 ASR 原文：{asr_text[:900]}" if real_asr_slices else "")
         )
         if frames_b64:
             live_data, meta = await chat_vision_json(sys_p, usr_p, frames_b64)
@@ -138,7 +162,8 @@ async def analyze_asset_once(
                 token_usage = meta
 
         if isinstance(live_data, dict):
-            if live_data.get("asr_summary"):
+            # Keep true Faster-Whisper verbatim ASR when available; otherwise use LLM summary
+            if not real_asr_slices and live_data.get("asr_summary"):
                 asr_text = str(live_data["asr_summary"]).strip()
             if live_data.get("hook_type"):
                 hook_type_val = str(live_data["hook_type"]).strip()[:40]
@@ -174,6 +199,8 @@ async def analyze_asset_once(
         "timeline": timeline_points,
         "summary": f"全片共 7 个结构化分镜，总长 {total_dur:.0f}s，核心转化峰值位于 01 痛点钩子与 04 过程演示。",
         "token_usage": token_usage,
+        "asr_provider": asr_provider_used,
+        "real_asr_slices": real_asr_slices,
     }
     existing.hook_type = hook_type_val
     existing.selling_points = selling_points_val
@@ -367,6 +394,47 @@ async def analyze_otc12_semantic(
                 }
             )
         normalized_slices = [s for s in normalized_slices if s["text"]]
+    if not normalized_slices:
+        # Prefer TRUE cached Faster-Whisper atomic slices if already transcribed!
+        cached_real_slices = (existing.highlights_json or {}).get("real_asr_slices") or []
+        if cached_real_slices:
+            normalized_slices = [
+                {
+                    "id": str(s["id"]),
+                    "start_time": str(s["start_time"]),
+                    "end_time": str(s["end_time"]),
+                    "text": str(s["text"]),
+                }
+                for s in cached_real_slices
+                if s.get("text")
+            ]
+        elif is_live_llm_enabled() and get_settings().local_gpu_enabled:
+            video_bytes = storage.get_bytes_if_exists(asset.object_key)
+            if video_bytes:
+                try:
+                    work_root = Path(r"D:\AGY_Work")
+                    work_root.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(prefix="aw_otc_asr_", dir=str(work_root)) as tmp:
+                        vp = Path(tmp) / "src.mp4"
+                        vp.write_bytes(video_bytes)
+                        asr_res = await asyncio.to_thread(transcribe_video_to_asr_slices, vp)
+                        if asr_res.get("slices"):
+                            normalized_slices = [
+                                {
+                                    "id": s["id"],
+                                    "start_time": s["start_time"],
+                                    "end_time": s["end_time"],
+                                    "text": s["text"],
+                                }
+                                for s in asr_res["slices"]
+                            ]
+                            existing.asr_text = asr_res.get("full_text") or existing.asr_text
+                            hl0 = dict(existing.highlights_json or {})
+                            hl0["real_asr_slices"] = asr_res["slices"]
+                            hl0["asr_provider"] = asr_res.get("provider")
+                            existing.highlights_json = hl0
+                except Exception:
+                    pass
     if not normalized_slices:
         normalized_slices = _synthesize_asr_slices_from_text(
             existing.asr_text or "",
