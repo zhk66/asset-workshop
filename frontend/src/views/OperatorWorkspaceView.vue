@@ -48,6 +48,10 @@
       <BatchProductionTab />
     </el-tab-pane>
 
+    <el-tab-pane label="Agent 工作流画布" name="workflow_canvas">
+      <WorkflowCanvasTab />
+    </el-tab-pane>
+
     <el-tab-pane label="A–G 八套参考框架" name="frameworks">
       <el-table :data="frameworks" stripe>
         <el-table-column prop="category" label="品类" width="100" />
@@ -199,6 +203,7 @@ import ViralBreakdownTab from "../components/ViralBreakdownTab.vue";
 import ScriptRiskStudioTab from "../components/ScriptRiskStudioTab.vue";
 import BatchProductionTab from "../components/BatchProductionTab.vue";
 import TencentAdsMonitorTab from "../components/TencentAdsMonitorTab.vue";
+import WorkflowCanvasTab from "../components/WorkflowCanvasTab.vue";
 
 const activeTab = ref("assets");
 const keyword = ref("");

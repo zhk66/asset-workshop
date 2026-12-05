@@ -40,40 +40,85 @@
         <el-card v-if="current" shadow="never">
           <template #header>
             <div class="card-head">
-              <span>高光时序拆解 · {{ current.asset_title }}</span>
-              <el-button size="small" type="primary" plain @click="rerun(current.asset_id)">重新解析</el-button>
+              <span>{{ viewMode === "otc12" ? "OTC 12 工位语义拆片（Gemma4 规范）" : "高光时序拆解" }} · {{ current.asset_title }}</span>
+              <div style="display: flex; gap: 8px; align-items: center">
+                <el-radio-group v-model="viewMode" size="small" @change="onViewModeChange">
+                  <el-radio-button value="segments7">7段高光曲线</el-radio-button>
+                  <el-radio-button value="otc12">OTC 12工位语义</el-radio-button>
+                </el-radio-group>
+                <el-button v-if="viewMode === 'segments7'" size="small" type="primary" plain @click="rerun(current.asset_id)">
+                  重新解析
+                </el-button>
+                <el-button v-else size="small" type="warning" plain :loading="otcLoading" @click="runOtc12(current.asset_id, true)">
+                  重新语义拆片
+                </el-button>
+              </div>
             </div>
           </template>
 
-          <div class="seg-strip">
-            <div
-              v-for="(seg, idx) in current.segments"
-              :key="seg.slot"
-              class="seg-card"
-              :class="{ active: activeSegIdx === idx }"
-              @click="pickSegment(idx)"
-            >
-              <div class="seg-slot">分镜 {{ idx + 1 }} ({{ seg.slot }})</div>
-              <div class="seg-label">{{ seg.label }}</div>
-              <div class="seg-time">{{ seg.time_range }}</div>
+          <!-- View 1: Existing 7-Segment Highlight Curve -->
+          <div v-if="viewMode === 'segments7'">
+            <div class="seg-strip">
+              <div
+                v-for="(seg, idx) in current.segments"
+                :key="seg.slot"
+                class="seg-card"
+                :class="{ active: activeSegIdx === idx }"
+                @click="pickSegment(idx)"
+              >
+                <div class="seg-slot">分镜 {{ idx + 1 }} ({{ seg.slot }})</div>
+                <div class="seg-label">{{ seg.label }}</div>
+                <div class="seg-time">{{ seg.time_range }}</div>
+              </div>
+            </div>
+
+            <div v-if="activeSeg" class="seg-detail">
+              <div class="seg-detail-head">
+                <strong>{{ activeSeg.title }}</strong>
+                <span class="time-badge">{{ activeSeg.time_range }}</span>
+              </div>
+              <p><el-tag size="small" effect="plain">策略拆解</el-tag> {{ activeSeg.strategy }}</p>
+              <p><el-tag size="small" type="success" effect="plain">执行要点</el-tag> {{ activeSeg.execution_tips }}</p>
+              <p><el-tag size="small" type="warning" effect="plain">画面建议</el-tag> {{ activeSeg.visuals }}</p>
+            </div>
+
+            <div ref="chartEl" class="chart-box" />
+
+            <div class="asr-box">
+              <div class="asr-title">提取口播全文（可一键导入脚本生成台）</div>
+              <div class="asr-text">{{ current.asr_text }}</div>
             </div>
           </div>
 
-          <div v-if="activeSeg" class="seg-detail">
-            <div class="seg-detail-head">
-              <strong>{{ activeSeg.title }}</strong>
-              <span class="time-badge">{{ activeSeg.time_range }}</span>
+          <!-- View 2: Phase 6B Strict OTC 12-Station Semantic Breakdown (Isolated from Remix Slots!) -->
+          <div v-else>
+            <el-alert
+              type="warning"
+              :title="otcData?.usage_boundary || '仅用于原片语义理解（保留原片真实顺序与原始 ASR 时间戳），严禁混入生产混剪编排'"
+              show-icon
+              :closable="false"
+              style="margin-bottom: 12px"
+            />
+            <div v-if="otcData" class="otc-toolbar">
+              <div style="font-size: 12px; color: #475569">
+                识别工位：<strong>{{ otcData.detected_stations_count }}</strong> 段 · 原子切片：{{ otcData.atomic_slices_count }} 条 · 互斥规则：{{ otcData.exclusion_rules_count }} 条 · 模型：{{ otcData.provider_model }}
+              </div>
+              <div style="display: flex; gap: 6px">
+                <el-button size="small" type="primary" plain @click="copyOtcJson">复制严格 5 字段 JSON</el-button>
+              </div>
             </div>
-            <p><el-tag size="small" effect="plain">策略拆解</el-tag> {{ activeSeg.strategy }}</p>
-            <p><el-tag size="small" type="success" effect="plain">执行要点</el-tag> {{ activeSeg.execution_tips }}</p>
-            <p><el-tag size="small" type="warning" effect="plain">画面建议</el-tag> {{ activeSeg.visuals }}</p>
-          </div>
 
-          <div ref="chartEl" class="chart-box" />
-
-          <div class="asr-box">
-            <div class="asr-title">提取口播全文（可一键导入脚本生成台）</div>
-            <div class="asr-text">{{ current.asr_text }}</div>
+            <div v-if="otcData?.stations?.length" class="otc-list">
+              <div v-for="(st, idx) in otcData.stations" :key="idx" class="otc-card">
+                <div class="otc-card-head">
+                  <el-tag size="small" type="primary" effect="dark">{{ st["工位标签"] }}</el-tag>
+                  <span class="otc-time">{{ st["起始时间"] }} — {{ st["结束时间"] }}</span>
+                  <span class="otc-slices">切片: {{ (st["包含原子切片ID"] || []).join(", ") }}</span>
+                </div>
+                <div class="otc-text">{{ st["工位原文"] }}</div>
+              </div>
+            </div>
+            <el-empty v-else description="点击右上角重新语义拆片即可生成 OTC 12 工位 5 字段 JSON" :image-size="60" />
           </div>
         </el-card>
         <el-empty v-else description="暂无已拆解爆款，请先在素材库中对任意视频点击“AI 拆解”" />
@@ -94,12 +139,44 @@ const keyword = ref("");
 const analyses = ref<any[]>([]);
 const current = ref<any | null>(null);
 const activeSegIdx = ref(0);
+const viewMode = ref<"segments7" | "otc12">("segments7");
+const otcData = ref<any | null>(null);
+const otcLoading = ref(false);
 const videoUrl = ref("");
 const videoRef = ref<HTMLVideoElement | null>(null);
 const chartEl = ref<HTMLDivElement | null>(null);
 let chartInstance: echarts.ECharts | null = null;
 
 const activeSeg = computed(() => current.value?.segments?.[activeSegIdx.value] ?? null);
+
+async function runOtc12(assetId: number, force = false) {
+  otcLoading.value = true;
+  try {
+    otcData.value = await apiRequest<any>(`/analyses/${assetId}/otc12-semantic`, {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    });
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "OTC 12工位语义拆片失败");
+  } finally {
+    otcLoading.value = false;
+  }
+}
+
+async function onViewModeChange() {
+  if (viewMode.value === "otc12" && current.value) {
+    await runOtc12(current.value.asset_id, false);
+  } else if (viewMode.value === "segments7") {
+    await nextTick();
+    renderChart();
+  }
+}
+
+async function copyOtcJson() {
+  if (!otcData.value?.stations) return;
+  await navigator.clipboard.writeText(JSON.stringify(otcData.value.stations, null, 2));
+  ElMessage.success("已复制 OTC 12 工位严格 5 字段 JSON");
+}
 
 async function loadList() {
   const q = keyword.value ? `?keyword=${encodeURIComponent(keyword.value)}` : "";
@@ -120,14 +197,19 @@ async function selectAnalysis(item: any | null) {
   if (!item) return;
   current.value = item;
   activeSegIdx.value = 0;
+  otcData.value = item.highlights?.otc12_semantic || null;
   try {
     const pv = await apiRequest<{ preview_url: string }>(`/assets/${item.asset_id}/preview-url`);
     videoUrl.value = pv.preview_url;
   } catch {
     videoUrl.value = "";
   }
-  await nextTick();
-  renderChart();
+  if (viewMode.value === "otc12" && !otcData.value) {
+    await runOtc12(item.asset_id, false);
+  } else if (viewMode.value === "segments7") {
+    await nextTick();
+    renderChart();
+  }
 }
 
 function pickSegment(idx: number) {
@@ -276,6 +358,45 @@ defineExpose({ reload: loadList });
 .asr-text {
   font-size: 13px;
   color: #374151;
+  line-height: 1.6;
+}
+.otc-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.otc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 430px;
+  overflow-y: auto;
+}
+.otc-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.otc-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.otc-time {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+}
+.otc-slices {
+  font-size: 11px;
+  color: #64748b;
+}
+.otc-text {
+  font-size: 13px;
+  color: #1e293b;
   line-height: 1.6;
 }
 </style>

@@ -65,7 +65,11 @@ async def _execute_single_job(
                 )
                 bgm_track = b_res.scalar_one_or_none()
 
-            color_filter = str((batch.postprocess_config or {}).get("color_filter") or "warm_clean")
+            color_filter = str(
+                combo.get("color_filter")
+                or (batch.postprocess_config or {}).get("color_filter")
+                or "warm_clean"
+            )
             finished = await concat_assets_to_finished(
                 db=db,
                 user=user,

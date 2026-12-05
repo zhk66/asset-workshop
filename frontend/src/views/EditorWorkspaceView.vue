@@ -117,6 +117,10 @@
       <el-tab-pane label="自主混剪制作台（无需抢单）" name="self_produce">
         <BatchProductionTab />
       </el-tab-pane>
+
+      <el-tab-pane label="Agent 工作流画布" name="workflow_canvas">
+        <WorkflowCanvasTab />
+      </el-tab-pane>
     </el-tabs>
 
     <!-- 剪辑自主上传素材/成片弹窗 -->
@@ -224,6 +228,7 @@ import { ElMessage } from "element-plus";
 import { apiRequest } from "../api/client";
 import BatchProductionTab from "../components/BatchProductionTab.vue";
 import EditorReplicationTab from "../components/EditorReplicationTab.vue";
+import WorkflowCanvasTab from "../components/WorkflowCanvasTab.vue";
 
 const tab = ref("open_pool");
 const tasks = ref<any[]>([]);

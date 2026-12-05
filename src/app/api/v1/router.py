@@ -16,6 +16,7 @@ from app.api.v1 import (
     scripts,
     tasks,
     users,
+    workflows,
 )
 
 api_router = APIRouter(prefix="/api/v1")
@@ -34,3 +35,4 @@ api_router.include_router(batches.router)
 api_router.include_router(ads.router)
 api_router.include_router(media.router)
 api_router.include_router(prompts.router)
+api_router.include_router(workflows.router)

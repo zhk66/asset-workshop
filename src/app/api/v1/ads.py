@@ -110,7 +110,7 @@ async def tencent_ads_realtime_webhook(
             "component_id": str(payload.get("component_id") or "") or None,
             "element_type": payload.get("element_type"),
             "reviewed_at": now,
-            "report_date": now.date(),
+            "report_date": date.today(),
             "reject_reason": str(r),
             "violation_time_ranges": str(time_ranges) if time_ranges else None,
             "violation_speech": str(violation_speech) if violation_speech else None,

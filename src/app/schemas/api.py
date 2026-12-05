@@ -161,3 +161,53 @@ class RemixPreflightRequest(BaseModel):
     enforce_same_product: bool = True
     min_active_slots: int = Field(default=3, ge=2, le=7)
     seed: int | None = None
+
+
+class PermutationRemixRequest(BaseModel):
+    candidate_asset_ids: list[int] = Field(min_length=3, max_length=20)
+    requested_count: int = Field(default=5, ge=1, le=100)
+    min_segments: int = Field(default=3, ge=3, le=7)
+    max_segments: int | None = Field(default=None, ge=3, le=7)
+    min_total_duration_sec: float = Field(default=90.0, ge=30.0, le=300.0)
+    max_total_duration_sec: float = Field(default=180.0, ge=60.0, le=600.0)
+    enforce_duration_guard: bool = True
+    enforce_same_product: bool = True
+    completely_different: bool = False
+    diff_dimensions_min: int = Field(default=2, ge=2, le=5)
+    diff_dimensions_max: int = Field(default=3, ge=2, le=5)
+    seed: int | None = None
+
+
+class Otc12SliceInput(BaseModel):
+    id: str | None = None
+    start_time: str | None = None
+    end_time: str | None = None
+    text: str
+
+
+class Otc12SemanticRequest(BaseModel):
+    asr_slices: list[Otc12SliceInput] | None = None
+    force: bool = False
+
+
+class WorkflowStage1Request(BaseModel):
+    reference_asset_id: int
+    product_name: str | None = None
+    product_image_url: str | None = None
+    production_mode: Literal["remix", "generate"] = "remix"
+    completely_different: bool = False
+    variant_count: int = Field(default=3, ge=1, le=20)
+    user_instruction: str = ""
+
+
+class WorkflowStage2Request(BaseModel):
+    reference_asset_id: int
+    reverse_prompt: str
+    rewritten_script: str
+    product_name: str | None = None
+    production_mode: Literal["remix", "generate"] = "remix"
+    completely_different: bool = False
+    variant_count: int = Field(default=3, ge=1, le=20)
+    output_action: Literal["preview_plan", "create_batch", "create_task"] = "preview_plan"
+    candidate_asset_ids: list[int] = Field(default_factory=list)
+    priority_stars: int = Field(default=4, ge=1, le=5)

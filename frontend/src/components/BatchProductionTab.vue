@@ -16,17 +16,107 @@
           <el-col :span="8">
             <el-form-item label="批产模式">
               <el-select v-model="batchForm.batch_type" style="width: 100%">
-                <el-option label="A–G 七槽位真实 FFmpeg 混剪" value="slot_remix" />
+                <el-option label="自由乱序排列 + 多元素差异混剪（90s–180s）" value="permutation_diff_remix" />
+                <el-option label="A–G 固定槽位 FFmpeg 混剪（100s–180s）" value="slot_remix" />
                 <el-option label="同音轨多画面对口型并发" value="lipsync_multi_scene" />
               </el-select>
             </el-form-item>
           </el-col>
           <el-col :span="8">
             <el-form-item label="目标条数">
-              <el-input-number v-model="batchForm.count" :min="1" :max="20" style="width: 100%" />
+              <el-input-number v-model="batchForm.count" :min="1" :max="50" style="width: 100%" />
             </el-form-item>
           </el-col>
         </el-row>
+
+        <!-- Phase 6A: 自由乱序排列（ABC/BAC/CBA/ABCD）+ 强制多元素差异变化 + 「完全不同」模式 -->
+        <div v-if="batchForm.batch_type === 'permutation_diff_remix'" class="slot-box perm-box">
+          <div class="slot-head">
+            <span>
+              <strong>自由排列 + 多元素差异混剪</strong>（A–G 候选片段在 90s–180s 内随机排列，严禁原片直接裸拼）
+            </span>
+            <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
+              <el-button
+                size="small"
+                :type="permForm.completely_different ? 'danger' : 'warning'"
+                :plain="!permForm.completely_different"
+                @click="permForm.completely_different = !permForm.completely_different"
+              >
+                {{ permForm.completely_different ? "已开启：完全不同（强换人物主体 + 全5维）" : "一键切换：完全不同（换人物主体）" }}
+              </el-button>
+              <el-switch v-model="permForm.enforce_same_product" active-text="同产品硬校验" />
+              <el-switch v-model="permForm.enforce_duration_guard" active-text="90s–180s守卫" />
+              <el-button size="small" type="primary" @click="runPermutationPlan">生成随机差异排列</el-button>
+            </div>
+          </div>
+
+          <el-row :gutter="12" style="margin-bottom: 8px">
+            <el-col :span="14">
+              <div class="slot-label">选择候选片段池（自动按 A/B/C/D/E/F/G 编号，至少选 3 个同产品片段）</div>
+              <el-select
+                v-model="permForm.candidate_asset_ids"
+                multiple
+                filterable
+                placeholder="选择 A–G 候选片段（例如 15s–30s 实拍片段）"
+                style="width: 100%"
+              >
+                <el-option
+                  v-for="a in clipAssets"
+                  :key="a.id"
+                  :label="`#${a.id} [${a.product_name || '未标品'}] ${a.title} (${a.duration_sec ?? '?'}s)`"
+                  :value="a.id"
+                />
+              </el-select>
+            </el-col>
+            <el-col :span="5">
+              <div class="slot-label">最少段数</div>
+              <el-input-number v-model="permForm.min_segments" :min="3" :max="7" size="small" style="width: 100%" />
+            </el-col>
+            <el-col :span="5">
+              <div class="slot-label">最多段数</div>
+              <el-input-number v-model="permForm.max_segments" :min="3" :max="7" size="small" style="width: 100%" />
+            </el-col>
+          </el-row>
+
+          <el-alert
+            v-if="permPlan"
+            :type="permPlan.ok ? 'success' : 'error'"
+            :title="
+              permPlan.ok
+                ? `已生成 ${permPlan.generated_count} 条无重自由排列（模式：${permPlan.completely_different ? '完全不同 · 强换人物主体' : '多元素差异 · 动2–3项'}）`
+                : '自由排列生成未通过'
+            "
+            show-icon
+            :closable="false"
+            style="margin-top: 8px"
+          >
+            <div v-for="(err, i) in permPlan.errors" :key="'pe' + i" style="font-size: 12px; color: #dc2626">• {{ err }}</div>
+            <div v-for="(w, i) in permPlan.warnings" :key="'pw' + i" style="font-size: 12px">• {{ w }}</div>
+          </el-alert>
+
+          <div v-if="permPlan?.combinations?.length" class="perm-grid">
+            <div v-for="c in permPlan.combinations" :key="c.variant_index" class="perm-card">
+              <div class="perm-card-head">
+                <strong>#{{ c.variant_index }} 顺序：{{ c.sequence_code }}</strong>
+                <el-tag size="small" :type="c.completely_different ? 'danger' : 'warning'">
+                  {{ c.total_duration_sec ? `${c.total_duration_sec}s` : `${c.segment_count}段` }} · {{ c.color_filter }}
+                </el-tag>
+              </div>
+              <div class="perm-dims">
+                <el-tag
+                  v-for="d in c.changed_dimensions"
+                  :key="d.key"
+                  size="small"
+                  :type="d.is_max_diff ? 'danger' : 'info'"
+                  effect="plain"
+                >
+                  {{ d.label }}
+                </el-tag>
+              </div>
+              <div class="perm-prompt-preview">{{ c.full_diff_prompt }}</div>
+            </div>
+          </div>
+        </div>
 
         <!-- A-G 3~7 段自由配料区 -->
         <div v-if="batchForm.batch_type === 'slot_remix'" class="slot-box">
@@ -224,6 +314,7 @@ const detail = ref<any | null>(null);
 const clipAssets = ref<any[]>([]);
 const bgmTracks = ref<any[]>([]);
 const preflight = ref<any | null>(null);
+const permPlan = ref<any | null>(null);
 
 const dlDialog = ref(false);
 const manifest = ref<any | null>(null);
@@ -234,10 +325,19 @@ const slotPools = reactive<Record<string, number[]>>({
   "01": [], "02": [], "03": [], "04": [], "05": [], "06": [], "07": [],
 });
 
+const permForm = reactive({
+  candidate_asset_ids: [] as number[],
+  min_segments: 3,
+  max_segments: 5,
+  enforce_same_product: true,
+  enforce_duration_guard: true,
+  completely_different: false,
+});
+
 const batchForm = reactive({
-  name: "A-G 真实混剪并发批次",
-  batch_type: "slot_remix",
-  count: 3,
+  name: "自由排列多元素差异混剪批次",
+  batch_type: "permutation_diff_remix",
+  count: 4,
   min_hamming: 3,
   enforce_same_product: true,
   enforce_duration_guard: true,
@@ -284,11 +384,49 @@ async function runPreflight() {
   }
 }
 
+async function runPermutationPlan() {
+  if (permForm.candidate_asset_ids.length < 3) {
+    ElMessage.warning("请至少选择 3 个同产品候选片段");
+    return;
+  }
+  try {
+    permPlan.value = await apiRequest<any>("/remix/permutation-plan", {
+      method: "POST",
+      body: JSON.stringify({
+        candidate_asset_ids: permForm.candidate_asset_ids,
+        requested_count: batchForm.count,
+        min_segments: permForm.min_segments,
+        max_segments: permForm.max_segments,
+        min_total_duration_sec: 90,
+        max_total_duration_sec: 180,
+        enforce_duration_guard: permForm.enforce_duration_guard,
+        enforce_same_product: permForm.enforce_same_product,
+        completely_different: permForm.completely_different,
+      }),
+    });
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "生成自由排列失败");
+  }
+}
+
 async function submitBatch() {
   submitting.value = true;
   try {
     let specs: any[] = [];
-    if (batchForm.batch_type === "slot_remix") {
+    if (batchForm.batch_type === "permutation_diff_remix") {
+      if (!permPlan.value) {
+        await runPermutationPlan();
+      }
+      if (!permPlan.value?.ok || !permPlan.value.combinations?.length) {
+        ElMessage.warning("请先选择候选片段并生成有效的自由差异排列方案");
+        return;
+      }
+      specs = permPlan.value.combinations.map((combo: any, idx: number) => ({
+        ...combo,
+        bgm_track_id: batchForm.bgm_track_id,
+        simulate_fail_once: batchForm.simulate_one_failure && idx === 0,
+      }));
+    } else if (batchForm.batch_type === "slot_remix") {
       if (!preflight.value) {
         await runPreflight();
       }
@@ -392,5 +530,45 @@ onMounted(loadAll);
   justify-content: space-between;
   align-items: center;
   margin-top: 6px;
+}
+.perm-box {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+.perm-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.perm-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px;
+}
+.perm-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.perm-dims {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.perm-prompt-preview {
+  font-size: 11px;
+  color: #475569;
+  white-space: pre-wrap;
+  line-height: 1.5;
+  max-height: 92px;
+  overflow-y: auto;
+  background: #f8fafc;
+  padding: 6px;
+  border-radius: 4px;
 }
 </style>
