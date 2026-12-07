@@ -220,6 +220,7 @@ const operatorMenuItems = [
 const editorMenuItems = [
   { index: "/editor?tab=my_dispatches", label: "我的派单列表（按运营分组）" },
   { index: "/editor?tab=clip_pool", label: "产线A：单剪 / 480p 短片池" },
+  { index: "/editor?tab=digital_human", label: "产线B：数字人口播批产(≤5)" },
   { index: "/editor?tab=abc_remix", label: "产线C：同运营 ABC 混剪台" },
   { index: "/editor?tab=shared_lib", label: "双空镜库 & 分段 BGM 库" },
   { index: "/editor?tab=my_roi", label: "我的成片消耗与 ROI" },

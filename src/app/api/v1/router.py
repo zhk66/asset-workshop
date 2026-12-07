@@ -8,6 +8,7 @@ from app.api.v1 import (
     banned_words,
     batches,
     bgm,
+    digital_human,
     dispatches,
     editor_studio,
     frameworks,
@@ -32,6 +33,7 @@ api_router.include_router(governance.router)
 api_router.include_router(products.router)
 api_router.include_router(dispatches.router)
 api_router.include_router(editor_studio.router)
+api_router.include_router(digital_human.router)
 api_router.include_router(taboos.router)
 api_router.include_router(assets.router)
 api_router.include_router(analyses.router)

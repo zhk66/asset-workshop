@@ -14,8 +14,12 @@
         <DispatchOrderTableTab mode="editor" />
       </el-tab-pane>
 
-      <el-tab-pane label="产线A：单剪 / 420p 短片池" name="clip_pool">
+      <el-tab-pane label="产线A：单剪 / 480p 短片池" name="clip_pool">
         <EditorClipPoolTab />
+      </el-tab-pane>
+
+      <el-tab-pane label="产线B：数字人口播批产" name="digital_human">
+        <EditorDigitalHumanTab />
       </el-tab-pane>
 
       <el-tab-pane label="产线C：同运营 ABC 混剪台" name="abc_remix">
@@ -347,6 +351,7 @@ import { useAuthStore } from "../stores/auth";
 import DispatchOrderTableTab from "../components/DispatchOrderTableTab.vue";
 import EditorAbcRemixTab from "../components/EditorAbcRemixTab.vue";
 import EditorClipPoolTab from "../components/EditorClipPoolTab.vue";
+import EditorDigitalHumanTab from "../components/EditorDigitalHumanTab.vue";
 import EditorReplicationTab from "../components/EditorReplicationTab.vue";
 import EditorSharedLibraryTab from "../components/EditorSharedLibraryTab.vue";
 import LongVideoSplitterTab from "../components/LongVideoSplitterTab.vue";
