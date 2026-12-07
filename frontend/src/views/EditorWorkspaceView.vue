@@ -90,6 +90,10 @@
         </el-table>
       </el-tab-pane>
 
+      <el-tab-pane label="长片 15s 拆段 & 三轨混剪" name="long_split">
+        <LongVideoSplitterTab />
+      </el-tab-pane>
+
       <el-tab-pane label="爆款拆解 & 自主混剪台" name="breakdown">
         <ViralBreakdownTab
           ref="editorBreakdownRef"
@@ -299,6 +303,7 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import { apiRequest } from "../api/client";
 import { useAuthStore } from "../stores/auth";
 import EditorReplicationTab from "../components/EditorReplicationTab.vue";
+import LongVideoSplitterTab from "../components/LongVideoSplitterTab.vue";
 import ViralBreakdownTab from "../components/ViralBreakdownTab.vue";
 import WorkflowCanvasTab from "../components/WorkflowCanvasTab.vue";
 
@@ -691,11 +696,6 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.toolbar {
-  display: flex;
-  justify-content: space-between;
-  margin-bottom: 14px;
-}
 .sidebar-driven-tabs :deep(> .el-tabs__header) {
   display: none;
 }

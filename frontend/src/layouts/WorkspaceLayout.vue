@@ -1,16 +1,26 @@
 <template>
   <el-container class="layout-shell">
-    <el-aside width="236px" class="sidebar">
+    <el-aside width="248px" class="sidebar">
       <div class="brand">
-        <span class="brand-title">Asset Workshop</span>
-        <el-tag size="small" effect="dark" :type="roleTagType">{{ roleLabel }}</el-tag>
+        <div class="brand-left">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="5 3 19 12 5 21 5 3" />
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <span class="brand-title">Asset Workshop</span>
+            <span class="brand-sub">AI 素材智能工作台</span>
+          </div>
+        </div>
+        <el-tag size="small" effect="dark" :type="roleTagType" class="role-badge">{{ roleLabel }}</el-tag>
       </div>
 
       <el-menu
         :default-active="activeMenuKey"
-        background-color="#111827"
-        text-color="#d1d5db"
-        active-text-color="#60a5fa"
+        background-color="transparent"
+        text-color="#94a3b8"
+        active-text-color="#ffffff"
         class="side-menu"
         @select="onMenuSelect"
       >
@@ -22,7 +32,8 @@
             :key="item.index"
             :index="item.index"
           >
-            <span>{{ item.label }}</span>
+            <span class="nav-dot" aria-hidden="true" />
+            <span class="nav-text">{{ item.label }}</span>
           </el-menu-item>
         </template>
 
@@ -30,7 +41,8 @@
         <template v-if="auth.role === 'admin'">
           <div class="menu-group-label">系统与权限（主管专属）</div>
           <el-menu-item index="/admin">
-            <span>权限与系统总览</span>
+            <span class="nav-dot" aria-hidden="true" />
+            <span class="nav-text">权限与系统总览</span>
           </el-menu-item>
         </template>
 
@@ -42,15 +54,24 @@
             :key="item.index"
             :index="item.index"
           >
-            <span>{{ item.label }}</span>
+            <span class="nav-dot" aria-hidden="true" />
+            <span class="nav-text">{{ item.label }}</span>
           </el-menu-item>
         </template>
       </el-menu>
+
+      <div class="sidebar-footer">
+        <span class="status-dot" />
+        <span>本地联调 · MinIO &amp; Redis 在线</span>
+      </div>
     </el-aside>
 
-    <el-container>
-      <el-header class="topbar">
-        <div class="page-title">{{ currentTitle }}</div>
+    <el-container class="content-shell">
+      <el-header height="60px" class="topbar">
+        <div class="topbar-left">
+          <span class="section-pill">{{ currentSectionLabel }}</span>
+          <h1 class="page-title">{{ currentTitle }}</h1>
+        </div>
         <div class="user-area">
           <!-- 运营主管专属：删除审批消息中心 -->
           <el-badge
@@ -63,12 +84,23 @@
               审批消息
             </el-button>
           </el-badge>
-          <span class="user-name">{{ auth.user?.display_name }} ({{ auth.user?.username }})</span>
-          <el-button size="small" @click="handleLogout">退出登录</el-button>
+
+          <div class="user-chip">
+            <div class="user-avatar">{{ userInitial }}</div>
+            <div class="user-meta">
+              <span class="user-name">{{ auth.user?.display_name || auth.user?.username }}</span>
+              <span class="user-handle">@{{ auth.user?.username }}</span>
+            </div>
+          </div>
+
+          <el-button size="small" plain @click="handleLogout">退出登录</el-button>
         </div>
       </el-header>
+
       <el-main class="main-body">
-        <router-view />
+        <div class="main-inner">
+          <router-view />
+        </div>
       </el-main>
     </el-container>
 
@@ -120,6 +152,7 @@ const operatorMenuItems = [
   { index: "/operator?tab=ads", label: "腾讯广告实时拒审 & 消耗看板" },
   { index: "/operator?tab=assets", label: "素材库 & 伴随 BGM" },
   { index: "/operator?tab=breakdown", label: "爆款拆解 & 并发混剪台" },
+  { index: "/operator?tab=long_split", label: "长片 15s 拆段 & 三轨混剪" },
   { index: "/operator?tab=workflow_canvas", label: "Agent 工作流画布" },
   { index: "/operator?tab=tasks_manage", label: "任务大厅（派单 / 改 / 删）" },
   { index: "/operator?tab=scripts", label: "Prompt 脚本 & 违禁词风控" },
@@ -128,6 +161,7 @@ const operatorMenuItems = [
 const editorMenuItems = [
   { index: "/editor?tab=open_pool", label: "开放任务大厅（抢单）" },
   { index: "/editor?tab=mine", label: "我的任务" },
+  { index: "/editor?tab=long_split", label: "长片 15s 拆段 & 三轨混剪" },
   { index: "/editor?tab=breakdown", label: "爆款拆解 & 自主混剪台" },
   { index: "/editor?tab=replicate", label: "爆款复刻 & 提示词生成" },
   { index: "/editor?tab=my_assets", label: "素材整理 & 伴随 BGM" },
@@ -147,11 +181,23 @@ const activeMenuKey = computed(() => {
   return route.path;
 });
 
+const currentSectionLabel = computed(() => {
+  if (route.path === "/admin") return "系统管理";
+  if (route.path === "/operator") return "投放运营";
+  if (route.path === "/editor") return "剪辑制作";
+  return "工作台";
+});
+
 const currentTitle = computed(() => {
   if (route.path === "/admin") return "权限与系统总览";
   const all = [...operatorMenuItems, ...editorMenuItems];
   const matched = all.find((i) => i.index === activeMenuKey.value);
   return matched ? matched.label : String(route.meta.title || "工作台");
+});
+
+const userInitial = computed(() => {
+  const name = auth.user?.display_name || auth.user?.username || "U";
+  return name.slice(0, 1).toUpperCase();
 });
 
 const roleLabel = computed(() => {
@@ -220,78 +266,274 @@ onBeforeUnmount(() => {
 <style scoped>
 .layout-shell {
   height: 100vh;
+  background: var(--aw-bg);
 }
+
 .sidebar {
-  background: #111827;
-  color: #fff;
+  background: linear-gradient(180deg, #0b1120 0%, #0f172a 100%);
+  color: #f8fafc;
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
+  border-right: 1px solid #1e293b;
+  overflow: hidden;
 }
+
 .brand {
-  padding: 18px 16px;
+  padding: 16px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid #1f2937;
+  gap: 8px;
+  border-bottom: 1px solid #1e293b;
+  flex-shrink: 0;
 }
+
+.brand-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.brand-logo {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #2563eb 0%, #3b82f6 100%);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35);
+  flex-shrink: 0;
+}
+
+.brand-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
 .brand-title {
   font-weight: 700;
-  font-size: 16px;
+  font-size: 14px;
+  color: #f8fafc;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
 }
+
+.brand-sub {
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 2px;
+}
+
+.role-badge {
+  flex-shrink: 0;
+}
+
 .side-menu {
   border-right: none;
-  padding-bottom: 20px;
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 10px 18px;
 }
+
 .menu-group-label {
-  padding: 14px 18px 6px;
+  padding: 14px 10px 6px;
   font-size: 11px;
   font-weight: 600;
-  color: #6b7280;
-  letter-spacing: 0.04em;
+  color: #64748b;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
 }
+
+:deep(.el-menu-item) {
+  height: 38px;
+  line-height: 38px;
+  border-radius: 8px;
+  margin-bottom: 3px;
+  padding: 0 12px !important;
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+:deep(.el-menu-item:hover) {
+  background-color: rgba(148, 163, 184, 0.12) !important;
+  color: #f1f5f9 !important;
+}
+
+:deep(.el-menu-item.is-active) {
+  background: linear-gradient(90deg, rgba(37, 99, 235, 0.28) 0%, rgba(59, 130, 246, 0.14) 100%) !important;
+  color: #ffffff !important;
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 #3b82f6;
+}
+
+.nav-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #475569;
+  margin-right: 10px;
+  flex-shrink: 0;
+  transition: background-color 150ms ease, transform 150ms ease;
+}
+
+:deep(.el-menu-item.is-active) .nav-dot {
+  background: #60a5fa;
+  transform: scale(1.2);
+}
+
+.nav-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-footer {
+  padding: 12px 16px;
+  border-top: 1px solid #1e293b;
+  font-size: 11px;
+  color: #64748b;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
+}
+
+.content-shell {
+  min-width: 0;
+  background: var(--aw-bg);
+}
+
 .topbar {
-  background: #fff;
-  border-bottom: 1px solid #e5e7eb;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--aw-border);
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 24px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  z-index: 10;
 }
-.page-title {
-  font-size: 16px;
+
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.section-pill {
+  font-size: 11px;
   font-weight: 600;
+  color: #1e40af;
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  padding: 3px 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
 }
+
+.page-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: #0f172a;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .user-area {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-shrink: 0;
 }
+
+.user-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 5px;
+  border-radius: 999px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.user-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: #1e40af;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.user-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
 .user-name {
-  font-size: 14px;
-  color: #4b5563;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
 }
+
+.user-handle {
+  font-size: 11px;
+  color: #64748b;
+}
+
 .main-body {
-  padding: 20px;
+  padding: 18px 22px 28px;
   overflow-y: auto;
 }
+
+.main-inner {
+  max-width: 1680px;
+  margin: 0 auto;
+}
+
 .drawer-top {
   display: flex;
   justify-content: space-between;
   align-items: center;
   margin-bottom: 12px;
 }
+
 .req-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
+
 .req-card {
   border: 1px solid #fed7aa;
   background: #fffbeb;
-  border-radius: 8px;
-  padding: 12px;
+  border-radius: 10px;
+  padding: 12px 14px;
 }
+
 .req-head {
   display: flex;
   justify-content: space-between;
@@ -299,16 +541,19 @@ onBeforeUnmount(() => {
   gap: 8px;
   margin-bottom: 6px;
 }
+
 .req-meta {
   font-size: 12px;
   color: #64748b;
   margin-bottom: 4px;
 }
+
 .req-reason {
   font-size: 13px;
   color: #1e293b;
   margin-bottom: 10px;
 }
+
 .req-actions {
   display: flex;
   gap: 8px;

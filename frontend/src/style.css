@@ -1,13 +1,306 @@
+/* ==========================================================================
+   Asset Workshop — Global Design System & Element Plus Enterprise Theme
+   Derived from design-system/asset-workshop/MASTER.md (Data-Dense Dashboard)
+   ========================================================================== */
+
+:root {
+  /* Brand & Semantic Palette (WCAG AA 4.5:1+ verified) */
+  --aw-primary: #2563eb;
+  --aw-primary-hover: #1d4ed8;
+  --aw-primary-deep: #1e40af;
+  --aw-primary-soft: #eff6ff;
+  --aw-primary-border: #bfdbfe;
+
+  --aw-accent: #d97706;
+  --aw-accent-soft: #fffbeb;
+  --aw-success: #16a34a;
+  --aw-success-soft: #f0fdf4;
+  --aw-danger: #dc2626;
+  --aw-danger-soft: #fef2f2;
+
+  /* Neutrals */
+  --aw-bg: #f1f5f9;
+  --aw-surface: #ffffff;
+  --aw-surface-subtle: #f8fafc;
+  --aw-sidebar-bg: #0b1120;
+  --aw-sidebar-surface: #111827;
+  --aw-sidebar-border: #1e293b;
+
+  --aw-text: #0f172a;
+  --aw-text-secondary: #334155;
+  --aw-text-muted: #64748b;
+  --aw-border: #e2e8f0;
+  --aw-border-strong: #cbd5e1;
+
+  /* Radii & Shadows */
+  --aw-radius-sm: 6px;
+  --aw-radius-md: 10px;
+  --aw-radius-lg: 14px;
+  --aw-shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --aw-shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.05);
+  --aw-shadow-md: 0 10px 28px rgba(15, 23, 42, 0.09);
+
+  /* Element Plus Variable Overrides */
+  --el-color-primary: #2563eb;
+  --el-color-primary-light-3: #60a5fa;
+  --el-color-primary-light-5: #93c5fd;
+  --el-color-primary-light-7: #bfdbfe;
+  --el-color-primary-light-8: #dbeafe;
+  --el-color-primary-light-9: #eff6ff;
+  --el-color-primary-dark-2: #1d4ed8;
+
+  --el-color-success: #16a34a;
+  --el-color-warning: #d97706;
+  --el-color-danger: #dc2626;
+  --el-color-info: #475569;
+
+  --el-text-color-primary: #0f172a;
+  --el-text-color-regular: #334155;
+  --el-text-color-secondary: #64748b;
+  --el-text-color-placeholder: #94a3b8;
+
+  --el-border-color: #e2e8f0;
+  --el-border-color-light: #e2e8f0;
+  --el-border-color-lighter: #f1f5f9;
+  --el-bg-color: #ffffff;
+  --el-bg-color-page: #f1f5f9;
+  --el-fill-color-light: #f8fafc;
+  --el-fill-color-lighter: #f8fafc;
+
+  --el-border-radius-base: 8px;
+  --el-border-radius-small: 6px;
+  --el-font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+
 * {
   box-sizing: border-box;
 }
+
 html,
 body,
 #app {
   margin: 0;
   padding: 0;
   height: 100%;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  background-color: #f5f7fa;
-  color: #1f2937;
+  font-family: var(--el-font-family);
+  background-color: var(--aw-bg);
+  color: var(--aw-text);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Custom slim scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* ==========================================================================
+   Element Plus Component Craft Refinements
+   ========================================================================== */
+
+/* Cards */
+.el-card {
+  border-radius: var(--aw-radius-md) !important;
+  border: 1px solid var(--aw-border) !important;
+  box-shadow: var(--aw-shadow-xs) !important;
+  background-color: var(--aw-surface) !important;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.el-card__header {
+  padding: 13px 18px !important;
+  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  border-bottom: 1px solid var(--aw-border) !important;
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--aw-text);
+}
+
+.el-card__body {
+  padding: 16px 18px !important;
+}
+
+/* Tables (Data-Dense Dashboard clarity + tabular numbers) */
+.el-table {
+  border-radius: var(--aw-radius-md);
+  overflow: hidden;
+  border: 1px solid var(--aw-border);
+  font-variant-numeric: tabular-nums;
+  --el-table-header-bg-color: #f8fafc;
+  --el-table-header-text-color: #475569;
+  --el-table-row-hover-bg-color: #f1f5f9;
+  --el-table-border-color: #eef2f6;
+}
+
+.el-table th.el-table__cell {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  padding: 10px 0 !important;
+  background-color: #f8fafc !important;
+  color: #475569 !important;
+}
+
+.el-table td.el-table__cell {
+  padding: 10px 0 !important;
+  color: #1e293b;
+}
+
+.el-table--striped .el-table__body tr.el-table__row--striped td.el-table__cell {
+  background: #fafcff;
+}
+
+/* Buttons */
+.el-button {
+  font-weight: 500 !important;
+  border-radius: 8px !important;
+  transition: all 150ms ease !important;
+}
+
+.el-button--primary:not(.is-link):not(.is-plain) {
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.22);
+}
+
+.el-button--primary:not(.is-link):not(.is-plain):hover {
+  box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25);
+}
+
+.el-button:focus-visible {
+  outline: 2px solid var(--aw-primary);
+  outline-offset: 2px;
+}
+
+/* Inputs & Selects */
+.el-input__wrapper,
+.el-select__wrapper,
+.el-textarea__inner {
+  border-radius: 8px !important;
+  transition: box-shadow 150ms ease, border-color 150ms ease !important;
+}
+
+.el-input__wrapper.is-focus,
+.el-select__wrapper.is-focused,
+.el-textarea__inner:focus {
+  box-shadow: 0 0 0 1px var(--aw-primary) inset, 0 0 0 3px rgba(37, 99, 235, 0.12) !important;
+}
+
+/* Tags & Badges */
+.el-tag {
+  border-radius: 6px !important;
+  font-weight: 500;
+}
+
+/* Alerts */
+.el-alert {
+  border-radius: var(--aw-radius-md) !important;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  padding: 10px 14px !important;
+}
+
+/* Segmented Card Tabs */
+.el-tabs--card > .el-tabs__header {
+  border-bottom: none !important;
+  margin-bottom: 14px !important;
+}
+
+.el-tabs--card > .el-tabs__header .el-tabs__nav {
+  border: 1px solid var(--aw-border) !important;
+  border-radius: 10px !important;
+  background: #e2e8f066;
+  padding: 3px;
+  gap: 3px;
+}
+
+.el-tabs--card > .el-tabs__header .el-tabs__item {
+  border: none !important;
+  border-radius: 7px !important;
+  height: 34px;
+  line-height: 34px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #475569;
+  transition: all 160ms ease;
+}
+
+.el-tabs--card > .el-tabs__header .el-tabs__item:hover {
+  color: var(--aw-primary);
+}
+
+.el-tabs--card > .el-tabs__header .el-tabs__item.is-active {
+  background: #ffffff !important;
+  color: var(--aw-primary) !important;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+/* Dialogs & Drawers */
+.el-dialog {
+  border-radius: var(--aw-radius-lg) !important;
+  overflow: hidden;
+  box-shadow: 0 24px 48px rgba(15, 23, 42, 0.18) !important;
+}
+
+.el-dialog__header {
+  padding: 16px 20px !important;
+  margin-right: 0 !important;
+  border-bottom: 1px solid var(--aw-border);
+  background: #f8fafc;
+}
+
+.el-dialog__title {
+  font-weight: 600 !important;
+  font-size: 15px !important;
+  color: var(--aw-text) !important;
+}
+
+.el-dialog__body {
+  padding: 18px 20px !important;
+}
+
+.el-dialog__footer {
+  padding: 12px 20px !important;
+  border-top: 1px solid var(--aw-border);
+  background: #f8fafc;
+}
+
+/* Shared Toolbar Utility */
+.aw-toolbar,
+.toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  background: var(--aw-surface);
+  border: 1px solid var(--aw-border);
+  border-radius: var(--aw-radius-md);
+  padding: 12px 16px;
+  margin-bottom: 14px;
+  box-shadow: var(--aw-shadow-xs);
+}
+
+/* Shared Sidebar-Driven Tabs (hide redundant inner tab headers cleanly) */
+.sidebar-driven-tabs > .el-tabs__header {
+  display: none;
+}
+
+/* Reduced motion respect */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }

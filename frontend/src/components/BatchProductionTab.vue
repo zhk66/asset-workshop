@@ -4,7 +4,12 @@
       <template #header>
         <div class="head-row">
           <span>并发批产与 A–G 真实 FFmpeg 混剪工作台</span>
-          <el-tag type="info" size="small">默认时长硬约束：100s–180s（1分40秒～3分钟）</el-tag>
+          <div style="display: flex; gap: 8px; align-items: center">
+            <el-tag v-if="queueStatus" :type="queueStatus.worker_online ? 'success' : 'warning'" size="small">
+              {{ queueStatus.worker_online ? `Redis ARQ 队列在线 · 并发 ${queueStatus.max_jobs}` : "本机异步队列模式" }}
+            </el-tag>
+            <el-tag type="info" size="small">默认时长硬约束：100s–180s（1分40秒～3分钟）</el-tag>
+          </div>
         </div>
       </template>
 
@@ -282,6 +287,20 @@
             </div>
           </template>
 
+          <div v-if="detail.status === 'queued' || detail.status === 'running'" style="margin-bottom: 12px">
+            <el-progress
+              :percentage="batchProgressPercent"
+              :striped="true"
+              :striped-flow="true"
+              :duration="8"
+              status="warning"
+            >
+              <span style="font-size: 12px; color: #b45309">
+                异步队列渲染中：{{ detail.succeeded_jobs + detail.failed_jobs }} / {{ detail.total_jobs }}（每 2 秒自动刷新）
+              </span>
+            </el-progress>
+          </div>
+
           <el-alert
             v-if="detail.failed_list?.length"
             type="error"
@@ -297,9 +316,14 @@
 
           <el-table :data="detail.jobs" size="small" stripe>
             <el-table-column prop="id" label="子任务ID" width="80" />
-            <el-table-column label="状态" width="90">
+            <el-table-column label="状态" width="95">
               <template #default="{ row }">
-                <el-tag :type="row.status === 'succeeded' ? 'success' : 'danger'" size="small">{{ row.status }}</el-tag>
+                <el-tag
+                  :type="row.status === 'succeeded' ? 'success' : row.status === 'failed' ? 'danger' : row.status === 'running' ? 'warning' : 'info'"
+                  size="small"
+                >
+                  {{ row.status }}
+                </el-tag>
               </template>
             </el-table-column>
             <el-table-column prop="retry_count" label="重试" width="55" />
@@ -391,7 +415,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { apiRequest } from "../api/client";
 import { useAssetHoverPreview } from "../composables/useAssetHoverPreview";
@@ -404,6 +428,38 @@ const submitting = ref(false);
 const retrying = ref(false);
 const batches = ref<any[]>([]);
 const detail = ref<any | null>(null);
+const queueStatus = ref<any | null>(null);
+let batchPollTimer: ReturnType<typeof setInterval> | null = null;
+
+const batchProgressPercent = computed(() => {
+  if (!detail.value || !detail.value.total_jobs) return 0;
+  const done = Number(detail.value.succeeded_jobs || 0) + Number(detail.value.failed_jobs || 0);
+  return Math.min(100, Math.round((done / detail.value.total_jobs) * 100));
+});
+
+function stopBatchPolling() {
+  if (batchPollTimer) {
+    clearInterval(batchPollTimer);
+    batchPollTimer = null;
+  }
+}
+
+function startBatchPolling(batchId: number) {
+  stopBatchPolling();
+  batchPollTimer = setInterval(async () => {
+    try {
+      const latest = await apiRequest<any>(`/batches/${batchId}`);
+      detail.value = latest;
+      if (latest.status !== "queued" && latest.status !== "running") {
+        stopBatchPolling();
+        await loadAll();
+        ElMessage.success(`批次 #${latest.id} 异步执行完成：成功 ${latest.succeeded_jobs} / 失败 ${latest.failed_jobs}`);
+      }
+    } catch {
+      stopBatchPolling();
+    }
+  }, 2000);
+}
 const clipAssets = ref<any[]>([]);
 const productList = ref<string[]>([]);
 const selectedProduct = ref("");
@@ -515,16 +571,18 @@ const batchForm = reactive({
 });
 
 async function loadAll(lockProduct?: string | null) {
-  const [bList, aRes, bgms, prods] = await Promise.all([
+  const [bList, aRes, bgms, prods, qStat] = await Promise.all([
     apiRequest<any[]>("/batches"),
     apiRequest<{ items: any[] }>("/assets?page_size=100"),
     apiRequest<any[]>("/bgm"),
     apiRequest<string[]>("/assets/products"),
+    apiRequest<any>("/batches/queue-status").catch(() => null),
   ]);
   batches.value = bList;
   clipAssets.value = aRes.items;
   bgmTracks.value = bgms;
   productList.value = prods;
+  queueStatus.value = qStat;
   const preferred = (lockProduct || props.presetProduct || "").trim();
   if (preferred && prods.includes(preferred)) {
     selectedProduct.value = preferred;
@@ -548,6 +606,11 @@ watch(
 async function selectBatch(row: any | null) {
   if (!row) return;
   detail.value = await apiRequest<any>(`/batches/${row.id}`);
+  if (detail.value && (detail.value.status === "queued" || detail.value.status === "running")) {
+    startBatchPolling(detail.value.id);
+  } else {
+    stopBatchPolling();
+  }
 }
 
 async function runPreflight() {
@@ -639,6 +702,7 @@ async function submitBatch() {
         name: batchForm.name,
         batch_type: batchForm.batch_type,
         job_specs: specs,
+        async_mode: true,
         postprocess: {
           transcode_h264_9_16: true,
           color_filter: batchForm.color_filter,
@@ -646,8 +710,13 @@ async function submitBatch() {
         },
       }),
     });
-    ElMessage.success(`批次执行结束：成功 ${created.succeeded_jobs} / 失败 ${created.failed_jobs}`);
     detail.value = created;
+    if (created.status === "queued" || created.status === "running") {
+      ElMessage.success(`批次 #${created.id} 已进入后台异步队列（${created.queue_backend || "async"}），实时刷新进度中`);
+      startBatchPolling(created.id);
+    } else {
+      ElMessage.success(`批次执行结束：成功 ${created.succeeded_jobs} / 失败 ${created.failed_jobs}`);
+    }
     await loadAll();
   } catch (err: any) {
     ElMessage.error(err?.detail || "发起批次失败");
@@ -660,8 +729,13 @@ async function retryFailed() {
   if (!detail.value) return;
   retrying.value = true;
   try {
-    detail.value = await apiRequest<any>(`/batches/${detail.value.id}/retry-failed`, { method: "POST" });
-    ElMessage.success(`已一键重跑 ${detail.value.retried_count} 条失败任务`);
+    detail.value = await apiRequest<any>(`/batches/${detail.value.id}/retry-failed?async_mode=true`, { method: "POST" });
+    if (detail.value.status === "queued" || detail.value.status === "running") {
+      ElMessage.success(`已将 ${detail.value.retried_count} 条失败任务重新推入异步队列`);
+      startBatchPolling(detail.value.id);
+    } else {
+      ElMessage.success(`已一键重跑 ${detail.value.retried_count} 条失败任务`);
+    }
     await loadAll();
   } catch (err: any) {
     ElMessage.error(err?.detail || "重跑失败");
@@ -682,6 +756,7 @@ function openPreview(url: string) {
 }
 
 onMounted(() => loadAll());
+onBeforeUnmount(() => stopBatchPolling());
 defineExpose({ reload: loadAll });
 </script>
 

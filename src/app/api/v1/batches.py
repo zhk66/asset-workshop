@@ -11,7 +11,13 @@ from app.core.storage import storage
 from app.models.asset import Asset
 from app.models.auth import User, UserRole
 from app.models.production import RenderBatch, RenderJob
-from app.services.batch_engine import create_and_run_batch, retry_failed_jobs_in_batch
+from app.services.batch_engine import (
+    create_and_run_batch,
+    create_queued_batch,
+    mark_failed_jobs_queued_for_retry,
+    retry_failed_jobs_in_batch,
+)
+from app.services.batch_queue import enqueue_render_batch, get_queue_status
 
 router = APIRouter(prefix="/batches", tags=["batches"])
 
@@ -27,10 +33,11 @@ class PostprocessConfig(BaseModel):
 
 class BatchCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    batch_type: Literal["lipsync_multi_scene", "slot_remix"] = "lipsync_multi_scene"
+    batch_type: Literal["lipsync_multi_scene", "slot_remix", "permutation_diff_remix"] = "lipsync_multi_scene"
     script_id: int | None = None
     job_specs: list[dict] = Field(min_length=1, max_length=100)
     postprocess: PostprocessConfig = Field(default_factory=PostprocessConfig)
+    async_mode: bool = False
 
 
 def _serialize_job(job: RenderJob, output_asset: Asset | None = None) -> dict:
@@ -109,12 +116,37 @@ async def list_batches(
     return [_serialize_batch(b) for b in res.scalars().all()]
 
 
+@router.get("/queue-status")
+async def api_batch_queue_status(
+    _current_user: User = Depends(get_current_user),
+) -> dict:
+    """Phase 7B: Inspect Redis ARQ queue depth and live worker heartbeat."""
+    return await get_queue_status()
+
+
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_batch(
     payload: BatchCreateRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    if payload.async_mode:
+        batch, jobs = await create_queued_batch(
+            db=db,
+            user=current_user,
+            name=payload.name,
+            batch_type=payload.batch_type,
+            job_specs=payload.job_specs,
+            script_id=payload.script_id,
+            postprocess_config=payload.postprocess.model_dump(),
+        )
+        enq = await enqueue_render_batch(batch.id, current_user.id)
+        enriched = await _load_enriched_jobs(db, jobs)
+        data = _serialize_batch(batch, enriched)
+        data["queue_backend"] = enq["backend"]
+        data["queue_job_id"] = enq["job_id"]
+        return data
+
     batch, jobs = await create_and_run_batch(
         db=db,
         user=current_user,
@@ -147,10 +179,24 @@ async def get_batch_detail(
 @router.post("/{batch_id}/retry-failed")
 async def retry_failed_batch_jobs(
     batch_id: int,
+    async_mode: bool = False,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     batch = await _get_accessible_batch(db, batch_id, current_user)
+    if async_mode:
+        batch, jobs, retried_count = await mark_failed_jobs_queued_for_retry(db, batch)
+        enq = None
+        if retried_count > 0:
+            enq = await enqueue_render_batch(batch.id, current_user.id)
+        enriched = await _load_enriched_jobs(db, jobs)
+        data = _serialize_batch(batch, enriched)
+        data["retried_count"] = retried_count
+        if enq:
+            data["queue_backend"] = enq["backend"]
+            data["queue_job_id"] = enq["job_id"]
+        return data
+
     batch, jobs, retried_count = await retry_failed_jobs_in_batch(db, batch, current_user)
     enriched = await _load_enriched_jobs(db, jobs)
     data = _serialize_batch(batch, enriched)

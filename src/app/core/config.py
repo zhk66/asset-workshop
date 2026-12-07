@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     local_models_dir: str = r"D:\AGY_Work\models"
     whisper_model_size: str = "small"
     demucs_model: str = "htdemucs"
+    arq_max_jobs: int = 3
+    arq_queue_name: str = "aw:batch_queue"
 
 
 @lru_cache

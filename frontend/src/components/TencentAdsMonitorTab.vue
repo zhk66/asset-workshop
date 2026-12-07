@@ -1,5 +1,29 @@
 <template>
   <div class="ads-monitor">
+    <!-- Data-Dense Dashboard KPI Summary Strip -->
+    <div class="kpi-strip">
+      <div class="kpi-card kpi-danger">
+        <div class="kpi-label">实时拒审记录</div>
+        <div class="kpi-value">{{ rejTotal }}</div>
+        <div class="kpi-sub">支持按 UID / DCID / 违规秒数秒级定位</div>
+      </div>
+      <div class="kpi-card kpi-warning">
+        <div class="kpi-label">最高频拒审点</div>
+        <div class="kpi-value kpi-value-text" :title="topReasonLabel">{{ topReasonLabel }}</div>
+        <div class="kpi-sub">{{ topReasonShare }}</div>
+      </div>
+      <div class="kpi-card kpi-primary">
+        <div class="kpi-label">当前页累计消耗</div>
+        <div class="kpi-value">¥ {{ totalMetricsCost.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</div>
+        <div class="kpi-sub">已监控 {{ metTotal }} 条投放创意台账</div>
+      </div>
+      <div class="kpi-card kpi-success">
+        <div class="kpi-label">当前页平均 ROI</div>
+        <div class="kpi-value">{{ avgMetricsRoi.toFixed(2) }}</div>
+        <div class="kpi-sub">{{ autoRefresh ? "30s 自动轮询监控中" : "手动刷新模式" }}</div>
+      </div>
+    </div>
+
     <div class="top-export-bar">
       <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
         <el-date-picker
@@ -244,7 +268,7 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import * as echarts from "echarts";
 import { ElMessage } from "element-plus";
 import { apiRequest } from "../api/client";
@@ -277,6 +301,21 @@ const metFilter = reactive({ keyword: "", min_cost: 0 });
 const metPage = ref(1);
 const metTotal = ref(0);
 const metrics = ref<any[]>([]);
+
+const topReasonLabel = computed(() => topReasons.value[0]?.trigger_point || "暂无拒审数据");
+const topReasonShare = computed(() => {
+  const first = topReasons.value[0];
+  if (!first) return "导入 XLSX 或接入 Webhook 后自动聚合";
+  return `累计 ${first.count} 次 · 占比 ${(Number(first.probability || 0) * 100).toFixed(1)}%`;
+});
+const totalMetricsCost = computed(() =>
+  metrics.value.reduce((sum, r) => sum + Number(r.cost || 0), 0)
+);
+const avgMetricsRoi = computed(() => {
+  if (!metrics.value.length) return 0;
+  const sum = metrics.value.reduce((acc, r) => acc + Number(r.roi || 0), 0);
+  return sum / metrics.value.length;
+});
 
 const trendDialog = ref(false);
 const trendCreativeId = ref("");
@@ -483,18 +522,78 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 14px;
+}
+.kpi-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-left: 4px solid #2563eb;
+  border-radius: 10px;
+  padding: 14px 16px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition: transform 150ms ease, box-shadow 150ms ease;
+}
+.kpi-card:hover {
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.06);
+}
+.kpi-danger { border-left-color: #dc2626; }
+.kpi-warning { border-left-color: #d97706; }
+.kpi-primary { border-left-color: #2563eb; }
+.kpi-success { border-left-color: #16a34a; }
+.kpi-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+  margin-bottom: 6px;
+}
+.kpi-value {
+  font-size: 24px;
+  font-weight: 700;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.kpi-value-text {
+  font-size: 16px;
+  line-height: 29px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kpi-sub {
+  font-size: 11.5px;
+  color: #64748b;
+  margin-top: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 1100px) {
+  .kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 .top-export-bar {
-  margin-bottom: 12px;
-  padding: 10px 12px;
-  background: #f0fdf4;
-  border: 1px solid #bbf7d0;
-  border-radius: 6px;
+  margin-bottom: 14px;
+  padding: 11px 16px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
 }
 .toolbar-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
   margin-bottom: 12px;
+  padding: 11px 14px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
   gap: 10px;
   flex-wrap: wrap;
 }

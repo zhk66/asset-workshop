@@ -473,6 +473,7 @@ async def clip_segment_from_asset(
             title=title,
             asset_type=AssetType.RAW_CLIP.value,
             category=category or source_asset.category,
+            product_name=source_asset.product_name,
             slot_hint=slot_hint,
             object_key=clip_key,
             file_md5=md5_hex,
@@ -482,7 +483,7 @@ async def clip_segment_from_asset(
             height=meta["height"],
             rights_verified=source_asset.rights_verified,
             status="ready",
-            tags={"source_asset_id": source_asset.id, "trim": [start_sec, end_sec]},
+            tags={"source_asset_id": source_asset.id, "parent_asset_id": source_asset.id, "trim": [start_sec, end_sec]},
             created_by=user.id,
         )
         db.add(clip_asset)
@@ -536,6 +537,7 @@ async def concat_assets_to_finished(
             title=title,
             asset_type=AssetType.FINISHED.value,
             category=source_assets[0].category if source_assets else None,
+            product_name=next((a.product_name for a in source_assets if a.product_name), None),
             object_key=out_key,
             file_md5=md5_hex,
             file_size_bytes=out_path.stat().st_size,
@@ -616,5 +618,376 @@ async def repair_rejected_video_and_save(
         await db.commit()
         await db.refresh(repaired_asset)
         return repaired_asset, report
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def detect_scene_cut_timestamps(input_mp4: Path, threshold: float = 0.30) -> list[float]:
+    """Detect visual scene change timestamps (seconds) using FFmpeg `select='gt(scene,T)',showinfo`."""
+    ffmpeg = resolve_media_bin("ffmpeg")
+    cmd = [
+        ffmpeg,
+        "-i",
+        str(input_mp4),
+        "-vf",
+        f"select='gt(scene,{threshold})',showinfo",
+        "-f",
+        "null",
+        "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    cuts: list[float] = []
+    for m in re.finditer(r"pts_time:(\d+(?:\.\d+)?)", proc.stderr or ""):
+        try:
+            ts = float(m.group(1))
+            if ts > 0.5:
+                cuts.append(round(ts, 2))
+        except ValueError:
+            continue
+    return sorted(set(cuts))
+
+
+def compute_split_intervals(
+    total_dur: float,
+    segment_sec: float = 15.0,
+    mode: str = "fixed",
+    scene_cuts: list[float] | None = None,
+    max_clips: int = 24,
+) -> list[tuple[float, float]]:
+    """
+    Split a long video into spliceable short clips centered on `segment_sec` (default 15.0s).
+    - `fixed`: clean 15s segments (merges trailing tail < 3.5s into previous segment).
+    - `scene`: snaps each ~15s boundary to the nearest detected visual scene cut within [0.6x, 1.4x].
+    """
+    if total_dur <= 0.5:
+        return []
+    seg = max(3.0, float(segment_sec or 15.0))
+    if total_dur <= seg + 3.5:
+        return [(0.0, round(total_dur, 2))]
+
+    intervals: list[tuple[float, float]] = []
+    cursor = 0.0
+    cuts = sorted(scene_cuts or [])
+
+    while cursor < total_dur - 0.5 and len(intervals) < max_clips:
+        remaining = total_dur - cursor
+        if remaining <= seg + 3.5:
+            intervals.append((round(cursor, 2), round(total_dur, 2)))
+            break
+
+        target_end = cursor + seg
+        if mode == "scene" and cuts:
+            lo = cursor + seg * 0.6
+            hi = min(total_dur - 2.0, cursor + seg * 1.4)
+            candidates = [c for c in cuts if lo <= c <= hi]
+            if candidates:
+                target_end = min(candidates, key=lambda c: abs(c - (cursor + seg)))
+
+        target_end = min(target_end, total_dur)
+        intervals.append((round(cursor, 2), round(target_end, 2)))
+        cursor = target_end
+
+    return intervals
+
+
+async def split_long_video_to_clips(
+    db: AsyncSession,
+    user: User,
+    source_asset: Asset,
+    segment_sec: float = 15.0,
+    mode: str = "fixed",
+    max_clips: int = 24,
+    product_name: str | None = None,
+) -> list[Asset]:
+    """
+    Phase 7A: Automatically split a downloaded/uploaded long remix video into multiple
+    spliceable ~15s short clips, inheriting product_name & parent lineage.
+    """
+    work_dir = _get_work_tmp_dir() / f"autosplit_{uuid.uuid4().hex[:8]}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        src_path = work_dir / "source.mp4"
+        storage.download_to_file(source_asset.object_key, str(src_path))
+        meta = probe_media_file(src_path)
+        total_dur = float(meta["duration_sec"] or 0.0)
+        if total_dur < 1.0:
+            raise ValueError("源视频时长过短，无法自动拆段")
+
+        cuts = detect_scene_cut_timestamps(src_path) if mode == "scene" else []
+        intervals = compute_split_intervals(
+            total_dur=total_dur,
+            segment_sec=segment_sec,
+            mode=mode,
+            scene_cuts=cuts,
+            max_clips=max_clips,
+        )
+        if not intervals:
+            raise ValueError("未能计算出有效切段区间")
+
+        eff_product = (product_name or "").strip() or source_asset.product_name
+        slot_letters = ["A", "B", "C", "D", "E", "F", "G"]
+        created_clips: list[Asset] = []
+        base_title = source_asset.title[:80]
+
+        for idx, (s, e) in enumerate(intervals, start=1):
+            out_path = work_dir / f"clip_{idx:02d}.mp4"
+            clip_meta = run_clip_segment_local(src_path, out_path, start_sec=s, end_sec=e)
+            md5_hex = compute_file_md5(out_path)
+            clip_key = f"team_{user.team_id}/raw_clip/split_{source_asset.id}_{idx:02d}_{uuid.uuid4().hex[:8]}.mp4"
+            storage.upload_file(str(out_path), clip_key, content_type="video/mp4")
+
+            default_slot = f"0{idx}" if idx <= 7 else None
+            label = slot_letters[idx - 1] if idx <= 7 else f"预留{idx - 7}"
+            clip_asset = Asset(
+                team_id=user.team_id,
+                title=f"{base_title} · 短片#{idx}({label}) [{int(s)}s-{int(e)}s]",
+                asset_type=AssetType.RAW_CLIP.value,
+                category=source_asset.category,
+                product_name=eff_product,
+                slot_hint=default_slot,
+                object_key=clip_key,
+                file_md5=md5_hex,
+                file_size_bytes=out_path.stat().st_size,
+                duration_sec=clip_meta["duration_sec"],
+                width=clip_meta["width"],
+                height=clip_meta["height"],
+                rights_verified=source_asset.rights_verified,
+                status="ready",
+                tags={
+                    "parent_asset_id": source_asset.id,
+                    "source_asset_id": source_asset.id,
+                    "split_index": idx,
+                    "start_sec": s,
+                    "end_sec": e,
+                    "split_mode": mode,
+                    "split_target_sec": segment_sec,
+                    "default_slot": slot_letters[idx - 1] if idx <= 7 else "reserve",
+                },
+                created_by=user.id,
+            )
+            db.add(clip_asset)
+            created_clips.append(clip_asset)
+
+        await db.commit()
+        for c in created_clips:
+            await db.refresh(c)
+        return created_clips
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def run_quick_separate_av_local(input_mp4: Path, muted_mp4: Path, audio_mp3: Path) -> dict:
+    """Fast FFmpeg picture/audio split (<1s): pure muted MP4 (`-an`) + separated MP3 audio (`-vn`)."""
+    ffmpeg = resolve_media_bin("ffmpeg")
+    meta = probe_media_file(input_mp4)
+    vp = subprocess.run(
+        [ffmpeg, "-y", "-i", str(input_mp4), "-an", "-c:v", "copy", "-movflags", "+faststart", str(muted_mp4)],
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    if vp.returncode != 0 or not muted_mp4.exists():
+        # Fallback re-encode if stream copy fails on odd container
+        vp2 = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i",
+                str(input_mp4),
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-movflags",
+                "+faststart",
+                str(muted_mp4),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if vp2.returncode != 0 or not muted_mp4.exists():
+            raise RuntimeError(f"FFmpeg 纯画面分离失败：{vp2.stderr[-300:]}")
+
+    has_audio = bool(meta.get("has_audio"))
+    if has_audio:
+        ap = subprocess.run(
+            [ffmpeg, "-y", "-i", str(input_mp4), "-vn", "-c:a", "libmp3lame", "-q:a", "3", str(audio_mp3)],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if ap.returncode != 0 or not audio_mp3.exists():
+            has_audio = False
+
+    return {"has_audio": has_audio, "duration_sec": meta.get("duration_sec")}
+
+
+def run_compose_av_clips_local(
+    input_specs: list[tuple[Path, str]],
+    output_mp4: Path,
+    bgm_file: Path | None = None,
+    color_filter: str = "warm_clean",
+    bgm_volume: float = 0.25,
+    width: int = 720,
+    height: int = 1280,
+    fps: int = 30,
+) -> dict:
+    """
+    Phase 7A Remix Composer:
+    - Each clip specifies `audio_mode` in {'keep', 'mute'}.
+    - When `audio_mode == 'mute'`, only pure visual video is kept (audio replaced with clean silence).
+    - Optional `bgm_file` (any separated clip audio / Demucs pure BGM / BgmTrack) is looped & mixed cleanly.
+    """
+    ffmpeg = resolve_media_bin("ffmpeg")
+    if not input_specs:
+        raise ValueError("至少需要 1 个短片进行混剪组装")
+
+    cmd = [ffmpeg, "-y"]
+    for clip_path, _ in input_specs:
+        cmd.extend(["-i", str(clip_path)])
+    if bgm_file is not None:
+        cmd.extend(["-stream_loop", "-1", "-i", str(bgm_file)])
+
+    filter_parts: list[str] = []
+    concat_inputs: list[str] = []
+    color_expr = FILTER_PRESETS.get(color_filter, "")
+    any_kept_audio = False
+
+    for idx, (clip_path, audio_mode) in enumerate(input_specs):
+        meta = probe_media_file(clip_path)
+        v_chain = (
+            f"[{idx}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p"
+        )
+        if color_expr:
+            v_chain += f",{color_expr}"
+        v_chain += f"[v{idx}]"
+        filter_parts.append(v_chain)
+
+        if audio_mode == "keep" and meta["has_audio"]:
+            any_kept_audio = True
+            filter_parts.append(f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{idx}]")
+        else:
+            dur = max(float(meta["duration_sec"] or 0.5), 0.5)
+            filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={dur:.2f}[a{idx}]")
+        concat_inputs.append(f"[v{idx}][a{idx}]")
+
+    n = len(input_specs)
+    filter_parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vout][amain]")
+
+    if bgm_file is not None:
+        bgm_idx = n
+        vol = max(0.05, min(1.0, float(bgm_volume if any_kept_audio else 0.85)))
+        filter_parts.append(
+            f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={vol:.2f}[abgm]"
+        )
+        filter_parts.append(
+            "[amain][abgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+        )
+        audio_map = "[aout]"
+    else:
+        audio_map = "[amain]"
+
+    cmd.extend(
+        [
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[vout]",
+            "-map",
+            audio_map,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            str(output_mp4),
+        ]
+    )
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg 画面/BGM 自选混剪组装失败: {proc.stderr[-500:]}")
+    return probe_media_file(output_mp4)
+
+
+async def compose_clips_with_av_selection(
+    db: AsyncSession,
+    user: User,
+    clip_specs: list[tuple[Asset, str, str]],  # (asset, slot_label, audio_mode)
+    title: str,
+    bgm_object_key: str | None = None,
+    bgm_track: BgmTrack | None = None,
+    color_filter: str = "warm_clean",
+    bgm_volume: float = 0.25,
+) -> Asset:
+    """Download chosen short clips + optional separated BGM, compose new remix MP4, and save Asset."""
+    work_dir = _get_work_tmp_dir() / f"compose_av_{uuid.uuid4().hex[:8]}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        local_specs: list[tuple[Path, str]] = []
+        for idx, (asset, _slot, audio_mode) in enumerate(clip_specs):
+            p = work_dir / f"clip_{idx:02d}.mp4"
+            storage.download_to_file(asset.object_key, str(p))
+            local_specs.append((p, audio_mode))
+
+        bgm_local: Path | None = None
+        chosen_bgm_key = bgm_object_key or (bgm_track.object_key if bgm_track else None)
+        if chosen_bgm_key:
+            bgm_local = work_dir / "chosen_bgm.mp3"
+            storage.download_to_file(chosen_bgm_key, str(bgm_local))
+
+        out_path = work_dir / "composed.mp4"
+        meta = run_compose_av_clips_local(
+            input_specs=local_specs,
+            output_mp4=out_path,
+            bgm_file=bgm_local,
+            color_filter=color_filter,
+            bgm_volume=bgm_volume,
+        )
+        md5_hex = compute_file_md5(out_path)
+        out_key = f"team_{user.team_id}/finished/remix_av_{uuid.uuid4().hex[:10]}.mp4"
+        storage.upload_file(str(out_path), out_key, content_type="video/mp4")
+
+        first_asset = clip_specs[0][0]
+        finished = Asset(
+            team_id=user.team_id,
+            title=title,
+            asset_type=AssetType.FINISHED.value,
+            category=first_asset.category,
+            product_name=next((a.product_name for a, _, _ in clip_specs if a.product_name), None),
+            object_key=out_key,
+            file_md5=md5_hex,
+            file_size_bytes=out_path.stat().st_size,
+            duration_sec=meta["duration_sec"],
+            width=meta["width"],
+            height=meta["height"],
+            rights_verified=True,
+            status="ready",
+            tags={
+                "composed_from_splits": [
+                    {"asset_id": a.id, "slot": slot, "audio_mode": amode}
+                    for a, slot, amode in clip_specs
+                ],
+                "bgm_object_key": chosen_bgm_key,
+                "bgm_track_id": bgm_track.id if bgm_track else None,
+                "color_filter": color_filter,
+            },
+            created_by=user.id,
+        )
+        db.add(finished)
+        await db.commit()
+        await db.refresh(finished)
+        return finished
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

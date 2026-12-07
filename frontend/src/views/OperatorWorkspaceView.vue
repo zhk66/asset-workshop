@@ -142,6 +142,10 @@
       <ScriptRiskStudioTab :frameworks="frameworks" />
     </el-tab-pane>
 
+    <el-tab-pane label="长片 15s 拆段 & 三轨混剪" name="long_split">
+      <LongVideoSplitterTab />
+    </el-tab-pane>
+
     <el-tab-pane label="Agent 工作流画布" name="workflow_canvas">
       <WorkflowCanvasTab />
     </el-tab-pane>
@@ -312,6 +316,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { apiRequest } from "../api/client";
 import { useAuthStore, type UserInfo } from "../stores/auth";
+import LongVideoSplitterTab from "../components/LongVideoSplitterTab.vue";
 import ViralBreakdownTab from "../components/ViralBreakdownTab.vue";
 import ScriptRiskStudioTab from "../components/ScriptRiskStudioTab.vue";
 import TencentAdsMonitorTab from "../components/TencentAdsMonitorTab.vue";
@@ -759,11 +764,6 @@ onMounted(loadInit);
 </script>
 
 <style scoped>
-.toolbar {
-  display: flex;
-  justify-content: space-between;
-  margin-bottom: 14px;
-}
 .ai-progress-banner {
   margin-bottom: 14px;
   padding: 10px 14px;

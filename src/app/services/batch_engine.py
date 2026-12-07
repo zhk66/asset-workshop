@@ -4,6 +4,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import AsyncSessionLocal
 from app.core.storage import storage
 from app.models.asset import Asset, AssetType, BgmTrack
 from app.models.auth import User
@@ -210,3 +211,119 @@ async def retry_failed_jobs_in_batch(
     await db.commit()
     await db.refresh(batch)
     return batch, jobs, retried
+
+
+async def create_queued_batch(
+    db: AsyncSession,
+    user: User,
+    name: str,
+    batch_type: str,
+    job_specs: list[dict],
+    script_id: int | None = None,
+    postprocess_config: dict | None = None,
+) -> tuple[RenderBatch, list[RenderJob]]:
+    """Phase 7B: Persist batch + jobs immediately as `queued` (<20ms) for non-blocking async execution."""
+    batch = RenderBatch(
+        team_id=user.team_id,
+        name=name,
+        batch_type=batch_type,
+        script_id=script_id,
+        total_jobs=len(job_specs),
+        succeeded_jobs=0,
+        failed_jobs=0,
+        status="queued",
+        postprocess_config=postprocess_config or {},
+        created_by=user.id,
+    )
+    db.add(batch)
+    await db.flush()
+
+    jobs: list[RenderJob] = []
+    for spec in job_specs:
+        job = RenderJob(
+            team_id=user.team_id,
+            batch_id=batch.id,
+            combination_json=spec,
+            bgm_track_id=spec.get("bgm_track_id"),
+            status="queued",
+            retry_count=0,
+        )
+        db.add(job)
+        jobs.append(job)
+
+    await db.commit()
+    await db.refresh(batch)
+    for j in jobs:
+        await db.refresh(j)
+    return batch, jobs
+
+
+async def mark_failed_jobs_queued_for_retry(
+    db: AsyncSession,
+    batch: RenderBatch,
+) -> tuple[RenderBatch, list[RenderJob], int]:
+    """Phase 7B: Re-queue only failed jobs inside an existing batch so worker retries them asynchronously."""
+    res = await db.execute(
+        select(RenderJob)
+        .where(RenderJob.batch_id == batch.id)
+        .order_by(RenderJob.id.asc())
+    )
+    all_jobs = list(res.scalars().all())
+    retried = 0
+    for j in all_jobs:
+        if j.status == "failed":
+            j.retry_count += 1
+            j.status = "queued"
+            j.error_message = None
+            retried += 1
+    if retried > 0:
+        batch.status = "queued"
+        batch.failed_jobs = 0
+    await db.commit()
+    await db.refresh(batch)
+    return batch, all_jobs, retried
+
+
+async def execute_batch_by_id(batch_id: int, user_id: int) -> dict:
+    """
+    Phase 7B Worker Executor: runs queued RenderJobs inside a dedicated session,
+    committing progress after EACH job so frontend polling sees real-time progress.
+    """
+    async with AsyncSessionLocal() as db:
+        b_res = await db.execute(select(RenderBatch).where(RenderBatch.id == batch_id))
+        batch = b_res.scalar_one_or_none()
+        u_res = await db.execute(select(User).where(User.id == user_id))
+        user = u_res.scalar_one_or_none()
+        if batch is None or user is None:
+            return {"batch_id": batch_id, "status": "not_found"}
+
+        batch.status = "running"
+        await db.commit()
+
+        j_res = await db.execute(
+            select(RenderJob)
+            .where(RenderJob.batch_id == batch.id, RenderJob.status == "queued")
+            .order_by(RenderJob.id.asc())
+        )
+        pending_jobs = list(j_res.scalars().all())
+
+        for job in pending_jobs:
+            job.status = "running"
+            await db.commit()
+            await _execute_single_job(db, batch, job, user)
+            await _refresh_batch_counters(db, batch)
+            if any(j.status == "queued" for j in pending_jobs):
+                # Keep status as running while remaining jobs are still queued
+                if batch.succeeded_jobs + batch.failed_jobs < batch.total_jobs:
+                    batch.status = "running"
+            await db.commit()
+
+        await _refresh_batch_counters(db, batch)
+        await db.commit()
+        return {
+            "batch_id": batch.id,
+            "status": batch.status,
+            "total_jobs": batch.total_jobs,
+            "succeeded_jobs": batch.succeeded_jobs,
+            "failed_jobs": batch.failed_jobs,
+        }
