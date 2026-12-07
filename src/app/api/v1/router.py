@@ -9,6 +9,7 @@ from app.api.v1 import (
     batches,
     bgm,
     dispatches,
+    editor_studio,
     frameworks,
     health,
     media,
@@ -28,6 +29,7 @@ api_router.include_router(auth.router)
 api_router.include_router(users.router)
 api_router.include_router(products.router)
 api_router.include_router(dispatches.router)
+api_router.include_router(editor_studio.router)
 api_router.include_router(taboos.router)
 api_router.include_router(assets.router)
 api_router.include_router(analyses.router)

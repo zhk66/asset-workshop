@@ -13,6 +13,18 @@
       <el-tab-pane label="我的派单列表（按运营分组）" name="my_dispatches">
         <DispatchOrderTableTab mode="editor" />
       </el-tab-pane>
+
+      <el-tab-pane label="产线A：单剪 / 420p 短片池" name="clip_pool">
+        <EditorClipPoolTab />
+      </el-tab-pane>
+
+      <el-tab-pane label="产线C：同运营 ABC 混剪台" name="abc_remix">
+        <EditorAbcRemixTab />
+      </el-tab-pane>
+
+      <el-tab-pane label="共享库：产品空镜 & 分类 BGM" name="shared_lib">
+        <EditorSharedLibraryTab />
+      </el-tab-pane>
       <el-tab-pane label="开放任务大厅（抢单 · 星级高置顶）" name="open_pool">
         <el-table :data="tasks" stripe>
           <el-table-column label="紧急度" width="115">
@@ -306,7 +318,10 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import { apiRequest } from "../api/client";
 import { useAuthStore } from "../stores/auth";
 import DispatchOrderTableTab from "../components/DispatchOrderTableTab.vue";
+import EditorAbcRemixTab from "../components/EditorAbcRemixTab.vue";
+import EditorClipPoolTab from "../components/EditorClipPoolTab.vue";
 import EditorReplicationTab from "../components/EditorReplicationTab.vue";
+import EditorSharedLibraryTab from "../components/EditorSharedLibraryTab.vue";
 import LongVideoSplitterTab from "../components/LongVideoSplitterTab.vue";
 import ViralBreakdownTab from "../components/ViralBreakdownTab.vue";
 import WorkflowCanvasTab from "../components/WorkflowCanvasTab.vue";

@@ -168,7 +168,9 @@ const operatorMenuItems = [
 
 const editorMenuItems = [
   { index: "/editor?tab=my_dispatches", label: "我的派单列表（按运营分组）" },
-  { index: "/editor?tab=my_assets", label: "素材整理 & 分类 BGM" },
+  { index: "/editor?tab=clip_pool", label: "产线A：单剪 / 420p 短片池" },
+  { index: "/editor?tab=abc_remix", label: "产线C：同运营 ABC 混剪台" },
+  { index: "/editor?tab=shared_lib", label: "共享库：产品空镜 & 分类 BGM" },
 ];
 
 const adminLabMenuItems = [
