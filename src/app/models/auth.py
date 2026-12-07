@@ -1,6 +1,6 @@
 import enum
 
-from sqlalchemy import Boolean, ForeignKey, Index, String
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin
@@ -25,6 +25,7 @@ class User(Base, TimestampMixin):
     __tablename__ = "users"
     __table_args__ = (
         Index("ix_users_team_role", "team_id", "role"),
+        Index("ix_users_team_group", "team_id", "group_name"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -33,4 +34,6 @@ class User(Base, TimestampMixin):
     display_name: Mapped[str] = mapped_column(String(100), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
     role: Mapped[str] = mapped_column(String(32), default=UserRole.EDITOR.value, nullable=False)
+    group_name: Mapped[str] = mapped_column(String(64), default="运营一组", nullable=False)
+    ai_daily_quota_limit: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

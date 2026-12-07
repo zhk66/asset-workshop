@@ -4,19 +4,53 @@
       type="info"
       show-icon
       :closable="false"
-      title="运营独立产品库（各运营私有维护、互不共享）"
-      description="在这里录入产品外观、用法用量（一天几次/干什么的）、底部固定产品广审 PNG 与顶部大字报预设；爆款反推后可一键按此处描述改词并锁定产品不走形。"
+      title="两层产品档案库（主档案锁广审图与保本 ROI + 各组运营私有卖点与顶部大字报库）"
+      description="运营主管在「产品主档案」锁定唯一底部固定产品广审 PNG 与保本 ROI 红线（运营上传广审 PNG 须主管审核生效）；各组运营在主档案下维护本组私有卖点、提示词模板及免审顶部大字报库。"
       style="margin-bottom: 14px"
     />
+
+    <!-- 第一层：产品主档案（主管锁定底部广审 PNG + 保本 ROI） -->
+    <el-card shadow="never" style="margin-bottom: 14px">
+      <template #header>
+        <div style="display: flex; justify-content: space-between; align-items: center">
+          <strong>第一层：全公司产品主档案（主管锁定唯一底部广审 PNG + 保本 ROI 红线）</strong>
+          <el-button v-if="auth.role === 'admin'" type="primary" size="small" @click="openMasterCreate">
+            + 新建产品主档案
+          </el-button>
+        </div>
+      </template>
+      <el-table :data="masters" stripe size="small">
+        <el-table-column prop="name" label="主产品名" min-width="150" />
+        <el-table-column prop="category" label="品类" width="100" />
+        <el-table-column prop="primary_symptom" label="主打病症" width="110" />
+        <el-table-column label="锁定保本 ROI" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" type="warning">{{ row.break_even_roi }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="锁定底部广审 PNG" width="150">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.bottom_compliance_png_key ? 'success' : 'info'">
+              {{ row.bottom_compliance_png_key ? "已锁定生效" : "待主管上传" }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="auth.role === 'admin'" label="操作" width="90">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" @click="openMasterEdit(row)">维护</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
 
     <div class="toolbar">
       <div style="display: flex; align-items: center; gap: 10px">
         <el-input v-model="keyword" placeholder="搜索我的产品名 / 病症" style="width: 240px" clearable />
         <el-checkbox v-if="auth.role === 'admin'" v-model="includeAll" @change="loadProducts">
-          主管视图：查看全部运营产品
+          主管视图：查看全部运营产品（含广审图待审队列）
         </el-checkbox>
       </div>
-      <el-button type="primary" @click="openCreate">新建私有产品</el-button>
+      <el-button type="primary" @click="openCreate">新建私有产品配置</el-button>
     </div>
 
     <el-table :data="filteredProducts" stripe>
@@ -34,10 +68,13 @@
           <el-tag size="small" type="warning">{{ row.break_even_roi }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="广审底图 / 顶部大字报" width="165">
+      <el-table-column label="广审底图 / 顶部大字报" width="215">
         <template #default="{ row }">
           <el-tag size="small" :type="row.bottom_compliance_png_key ? 'success' : 'info'">
-            {{ row.bottom_compliance_png_key ? "已配广审底图" : "未配底图" }}
+            {{ row.bottom_compliance_png_key ? "广审已生效" : "未配底图" }}
+          </el-tag>
+          <el-tag v-if="row.compliance_png_status === 'pending_review'" size="small" type="danger" style="margin-left: 4px">
+            广审待主管审
           </el-tag>
           <el-tag size="small" type="warning" style="margin-left: 4px">
             大字报 {{ (row.top_banner_png_keys?.length || 0) + (row.top_banner_text_presets?.length || 0) }}
@@ -47,8 +84,24 @@
       <el-table-column label="参考图" width="80">
         <template #default="{ row }">{{ row.reference_image_keys?.length || 0 }} 张</template>
       </el-table-column>
-      <el-table-column label="操作" width="140" fixed="right">
+      <el-table-column label="操作" width="210" fixed="right">
         <template #default="{ row }">
+          <el-button
+            v-if="auth.role === 'admin' && row.compliance_png_status === 'pending_review'"
+            link
+            type="success"
+            @click="approveCompliancePng(row.id, true)"
+          >
+            批准广审
+          </el-button>
+          <el-button
+            v-if="auth.role === 'admin' && row.compliance_png_status === 'pending_review'"
+            link
+            type="warning"
+            @click="approveCompliancePng(row.id, false)"
+          >
+            驳回
+          </el-button>
           <el-button link type="primary" @click="openEdit(row)">编辑</el-button>
           <el-button link type="danger" @click="handleDelete(row)">删除</el-button>
         </template>
@@ -57,6 +110,19 @@
 
     <el-dialog v-model="dialogOpen" :title="editingId ? '编辑私有产品档案' : '新建私有产品档案'" width="760px">
       <el-form :model="form" label-width="115px" size="small">
+        <el-form-item label="关联产品主档案">
+          <el-select
+            v-model="form.master_product_id"
+            clearable
+            filterable
+            placeholder="选主管建好的产品主档案（自动继承锁定广审 PNG 与保本 ROI）"
+            style="width: 100%"
+            @change="onPickMaster"
+          >
+            <el-option v-for="m in masters" :key="m.id" :label="`${m.name} (保本ROI ${m.break_even_roi})`" :value="m.id" />
+          </el-select>
+        </el-form-item>
+
         <el-row :gutter="12">
           <el-col :span="12">
             <el-form-item label="产品名" required>
@@ -69,6 +135,19 @@
             </el-form-item>
           </el-col>
         </el-row>
+
+        <el-form-item label="关联产品主档案">
+          <el-select
+            v-model="form.master_product_id"
+            clearable
+            filterable
+            placeholder="选主管建好的产品主档案（自动继承锁定广审 PNG 与保本 ROI）"
+            style="width: 100%"
+            @change="onPickMaster"
+          >
+            <el-option v-for="m in masters" :key="m.id" :label="`${m.name} (保本ROI ${m.break_even_roi})`" :value="m.id" />
+          </el-select>
+        </el-form-item>
 
         <el-row :gutter="12">
           <el-col :span="8">
@@ -87,6 +166,19 @@
             </el-form-item>
           </el-col>
         </el-row>
+
+        <el-form-item label="关联产品主档案">
+          <el-select
+            v-model="form.master_product_id"
+            clearable
+            filterable
+            placeholder="选主管建好的产品主档案（自动继承锁定广审 PNG 与保本 ROI）"
+            style="width: 100%"
+            @change="onPickMaster"
+          >
+            <el-option v-for="m in masters" :key="m.id" :label="`${m.name} (保本ROI ${m.break_even_roi})`" :value="m.id" />
+          </el-select>
+        </el-form-item>
 
         <el-row :gutter="12">
           <el-col :span="12">
@@ -173,6 +265,36 @@
         <el-button type="primary" :loading="saving" @click="saveProduct">保存产品档案</el-button>
       </template>
     </el-dialog>
+
+    <!-- 主管新建/维护产品主档案弹窗 -->
+    <el-dialog v-model="masterDialog" :title="editingMasterId ? '维护产品主档案' : '新建产品主档案（主管锁定）'" width="560px">
+      <el-form :model="masterForm" label-width="115px" size="small">
+        <el-form-item label="主产品名" required>
+          <el-input v-model="masterForm.name" placeholder="全公司统一产品名" />
+        </el-form-item>
+        <el-row :gutter="12">
+          <el-col :span="12">
+            <el-form-item label="品类"><el-input v-model="masterForm.category" /></el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="主打病症"><el-input v-model="masterForm.primary_symptom" /></el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="锁定保本 ROI">
+          <el-input-number v-model="masterForm.break_even_roi" :min="0.1" :max="20" :step="0.1" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="锁定底部广审PNG">
+          <input type="file" accept="image/png,image/webp,image/jpeg" @change="uploadMasterPng" />
+          <div style="font-size: 12px; color: #64748b">
+            {{ masterForm.bottom_compliance_png_key ? "已上传（主管保存即生效）" : "上传唯一合规透明底广审 PNG" }}
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="masterDialog = false">取消</el-button>
+        <el-button type="primary" :loading="savingMaster" @click="saveMaster">保存主档案</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -183,6 +305,7 @@ import { apiRequest } from "../api/client";
 import { useAuthStore } from "../stores/auth";
 
 const auth = useAuthStore();
+const masters = ref<any[]>([]);
 const products = ref<any[]>([]);
 const keyword = ref("");
 const includeAll = ref(false);
@@ -190,7 +313,19 @@ const dialogOpen = ref(false);
 const editingId = ref<number | null>(null);
 const saving = ref(false);
 
+const masterDialog = ref(false);
+const editingMasterId = ref<number | null>(null);
+const savingMaster = ref(false);
+const masterForm = reactive({
+  name: "",
+  category: "大健康",
+  primary_symptom: "",
+  break_even_roi: 1.5,
+  bottom_compliance_png_key: "" as string | null,
+});
+
 const form = reactive({
+  master_product_id: null as number | null,
   name: "",
   primary_symptom: "",
   category: "大健康",
@@ -224,11 +359,99 @@ const filteredProducts = computed(() => {
 
 async function loadProducts() {
   const q = auth.role === "admin" && includeAll.value ? "?include_all=true" : "";
-  products.value = await apiRequest<any[]>(`/products${q}`);
+  const [mList, pList] = await Promise.all([
+    apiRequest<any[]>("/products/masters"),
+    apiRequest<any[]>(`/products${q}`),
+  ]);
+  masters.value = mList || [];
+  products.value = pList || [];
+}
+
+function onPickMaster(mid: number | null) {
+  const m = masters.value.find((x) => x.id === mid);
+  if (!m) return;
+  form.name = m.name;
+  form.category = m.category || "大健康";
+  form.primary_symptom = m.primary_symptom || "";
+  form.break_even_roi = Number(m.break_even_roi || 1.5);
+}
+
+function openMasterCreate() {
+  editingMasterId.value = null;
+  masterForm.name = "";
+  masterForm.category = "大健康";
+  masterForm.primary_symptom = "";
+  masterForm.break_even_roi = 1.5;
+  masterForm.bottom_compliance_png_key = null;
+  masterDialog.value = true;
+}
+
+function openMasterEdit(m: any) {
+  editingMasterId.value = m.id;
+  masterForm.name = m.name || "";
+  masterForm.category = m.category || "大健康";
+  masterForm.primary_symptom = m.primary_symptom || "";
+  masterForm.break_even_roi = Number(m.break_even_roi || 1.5);
+  masterForm.bottom_compliance_png_key = m.bottom_compliance_png_key || null;
+  masterDialog.value = true;
+}
+
+async function uploadMasterPng(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0];
+  if (!f) return;
+  try {
+    const res = await uploadToMinio(f, "bottom_compliance");
+    masterForm.bottom_compliance_png_key = res.object_key;
+    ElMessage.success("主档案广审 PNG 已上传");
+  } catch (err: any) {
+    ElMessage.error(err?.message || "上传失败");
+  }
+}
+
+async function saveMaster() {
+  if (!masterForm.name.trim()) {
+    ElMessage.warning("请填写主产品名称");
+    return;
+  }
+  savingMaster.value = true;
+  try {
+    if (editingMasterId.value) {
+      await apiRequest(`/products/masters/${editingMasterId.value}`, {
+        method: "PATCH",
+        body: JSON.stringify(masterForm),
+      });
+    } else {
+      await apiRequest("/products/masters", {
+        method: "POST",
+        body: JSON.stringify(masterForm),
+      });
+    }
+    ElMessage.success("产品主档案已保存生效");
+    masterDialog.value = false;
+    await loadProducts();
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "保存主档案失败");
+  } finally {
+    savingMaster.value = false;
+  }
+}
+
+async function approveCompliancePng(productId: number, approve: boolean) {
+  try {
+    await apiRequest(`/products/${productId}/approve-compliance-png`, {
+      method: "POST",
+      body: JSON.stringify({ approve }),
+    });
+    ElMessage.success(approve ? "广审 PNG 已批准生效" : "已驳回该广审 PNG");
+    await loadProducts();
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "审批失败");
+  }
 }
 
 function resetForm() {
   editingId.value = null;
+  form.master_product_id = null;
   form.name = "";
   form.primary_symptom = "";
   form.category = "大健康";
@@ -255,6 +478,7 @@ function openCreate() {
 function openEdit(row: any) {
   resetForm();
   editingId.value = row.id;
+  form.master_product_id = row.master_product_id || null;
   form.name = row.name || "";
   form.primary_symptom = row.primary_symptom || "";
   form.category = row.category || "大健康";

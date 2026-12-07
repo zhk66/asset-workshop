@@ -13,8 +13,10 @@ Phase V2-M2 Core Media & Remix Engine:
 from itertools import permutations
 from pathlib import Path
 import random
+import re
 import subprocess
 from typing import Any
+import zipfile
 
 from app.services.media_ffmpeg import FILTER_PRESETS, probe_media_file, resolve_media_bin
 
@@ -51,6 +53,7 @@ def plan_abc_shuffled_remix(
     target_count: int,
     max_total_duration_sec: float = 180.0,
     allow_shuffle_order: bool = True,
+    max_overlap_ratio: float = 1.0,
     seed: int | None = None,
 ) -> dict[str, Any]:
     """
@@ -60,6 +63,8 @@ def plan_abc_shuffled_remix(
       - Draws 1 clip from A, 1 from B, 1 from C, allowing shuffled order (ABC/ACB/BAC/BCA/CAB/CBA).
       - Hard 3-minute ceiling: if a combo exceeds `max_total_duration_sec` (default 180s),
         DISCARDS it and re-draws until `target_count` valid combos are filled!
+      - Configurable overlap ceiling (`max_overlap_ratio`, 0.1..1.0): discards combos whose shared clip
+        overlap with previously chosen combos exceeds the editor-configured threshold!
     """
     if not target_count or target_count < 1:
         raise ValueError("必须由剪辑手动填写目标混剪条数（≥ 1），不填不混拼")
@@ -73,14 +78,25 @@ def plan_abc_shuffled_remix(
         raise ValueError("ABC 三组均需至少包含 1 条素材")
 
     group_orders = list(permutations(["A", "B", "C"])) if allow_shuffle_order else [("A", "B", "C")]
+    eff_overlap = max(0.0, min(1.0, float(max_overlap_ratio)))
 
-    # Build candidate space without materializing millions of combos: random rejection sampling
-    # with deterministic fallback when small pool is nearly exhausted.
     selected: list[dict[str, Any]] = []
     seen_sequences: set[tuple[int, int, int]] = set()
+    chosen_sets: list[set[int]] = []
     discarded_over_3min = 0
+    discarded_over_overlap = 0
 
-    max_attempts = max(target_count * 40, 400)
+    def _exceeds_overlap(ids: list[int]) -> bool:
+        if eff_overlap >= 0.999 or not chosen_sets:
+            return False
+        cur = set(ids)
+        for prev in chosen_sets:
+            ratio = len(cur & prev) / 3.0
+            if ratio > eff_overlap + 1e-6:
+                return True
+        return False
+
+    max_attempts = max(target_count * 60, 600)
     for _ in range(max_attempts):
         if len(selected) >= target_count:
             break
@@ -90,7 +106,8 @@ def plan_abc_shuffled_remix(
         order = rng.choice(group_orders)
         by_group = {"A": ca, "B": cb, "C": cc}
         ordered_clips = [by_group[g] for g in order]
-        seq_key = (int(ordered_clips[0]["id"]), int(ordered_clips[1]["id"]), int(ordered_clips[2]["id"]))
+        ids = [int(x["id"]) for x in ordered_clips]
+        seq_key = (ids[0], ids[1], ids[2])
         if seq_key in seen_sequences:
             continue
 
@@ -98,13 +115,17 @@ def plan_abc_shuffled_remix(
         if total_dur > max_total_duration_sec:
             discarded_over_3min += 1
             continue
+        if _exceeds_overlap(ids):
+            discarded_over_overlap += 1
+            continue
 
         seen_sequences.add(seq_key)
+        chosen_sets.append(set(ids))
         selected.append(
             {
                 "index": len(selected) + 1,
                 "group_order": "".join(order),
-                "asset_ids": [int(x["id"]) for x in ordered_clips],
+                "asset_ids": ids,
                 "clip_titles": [str(x.get("title") or f"#{x['id']}") for x in ordered_clips],
                 "total_duration_sec": total_dur,
             }
@@ -130,19 +151,20 @@ def plan_abc_shuffled_remix(
                             break
                         by_group = {"A": ca, "B": cb, "C": cc}
                         ordered_clips = [by_group[g] for g in order]
-                        seq_key = (
-                            int(ordered_clips[0]["id"]),
-                            int(ordered_clips[1]["id"]),
-                            int(ordered_clips[2]["id"]),
-                        )
+                        ids = [int(x["id"]) for x in ordered_clips]
+                        seq_key = (ids[0], ids[1], ids[2])
                         if seq_key in seen_sequences:
                             continue
+                        if _exceeds_overlap(ids):
+                            discarded_over_overlap += 1
+                            continue
                         seen_sequences.add(seq_key)
+                        chosen_sets.append(set(ids))
                         selected.append(
                             {
                                 "index": len(selected) + 1,
                                 "group_order": "".join(order),
-                                "asset_ids": [int(x["id"]) for x in ordered_clips],
+                                "asset_ids": ids,
                                 "clip_titles": [str(x.get("title") or f"#{x['id']}") for x in ordered_clips],
                                 "total_duration_sec": total_dur,
                             }
@@ -158,6 +180,13 @@ def plan_abc_shuffled_remix(
         "requested_count": target_count,
         "generated_count": len(selected),
         "discarded_over_3min": discarded_over_3min,
+        "discarded_over_overlap": discarded_over_overlap,
+        "max_overlap_ratio": eff_overlap,
+        "overlap_warning": (
+            f"在重复度阈值 ≤ {int(eff_overlap * 100)}% 下仅凑出 {len(selected)}/{target_count} 条，建议补充新短片或调高阈值"
+            if len(selected) < target_count
+            else None
+        ),
         "max_total_duration_sec": max_total_duration_sec,
         "combinations": selected,
     }
@@ -414,6 +443,150 @@ def _escape_ffmpeg_filter_path(p: Path) -> str:
     return s
 
 
+def inspect_video_health(video_path: Path) -> dict[str, Any]:
+    """
+    Automated post-remix quality gate (detects black screen, long silence, frozen frames & A/V drift).
+    """
+    ffmpeg = resolve_media_bin("ffmpeg")
+    ffprobe = resolve_media_bin("ffprobe")
+    meta = probe_media_file(video_path)
+    issues: list[str] = []
+    if not meta.get("duration_sec") or meta["duration_sec"] <= 0.2:
+        issues.append("成片时长异常（≤0.2s）")
+    if not meta.get("width") or not meta.get("height"):
+        issues.append("画面分辨率解析失败")
+
+    # Measure A/V duration drift via ffprobe
+    av_drift = 0.0
+    try:
+        p = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration",
+                "-of",
+                "default=noprint_wrappers=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        v_dur = a_dur = None
+        cur_type = None
+        for line in p.stdout.splitlines():
+            if line.startswith("codec_type="):
+                cur_type = line.split("=", 1)[1].strip()
+            elif line.startswith("duration="):
+                val = line.split("=", 1)[1].strip()
+                try:
+                    fval = float(val)
+                except ValueError:
+                    continue
+                if cur_type == "video":
+                    v_dur = fval
+                elif cur_type == "audio":
+                    a_dur = fval
+        if v_dur is not None and a_dur is not None:
+            av_drift = round(abs(v_dur - a_dur), 3)
+            if av_drift > 1.5:
+                issues.append(f"音画时长漂移 {av_drift}s (>1.5s)")
+    except Exception:
+        pass
+
+    # Single-pass FFmpeg blackdetect + silencedetect + freezedetect scan
+    black_cnt = 0
+    silence_cnt = 0
+    freeze_cnt = 0
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-i",
+                str(video_path),
+                "-vf",
+                "blackdetect=d=1.2:pix_th=0.08,freezedetect=n=-60dB:d=2.5",
+                "-af",
+                "silencedetect=n=-50dB:d=3.5",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        stderr = proc.stderr or ""
+        black_cnt = len(re.findall(r"black_duration:", stderr))
+        silence_cnt = len(re.findall(r"silence_duration:", stderr))
+        freeze_cnt = len(re.findall(r"freeze_duration:", stderr))
+        if black_cnt > 0:
+            issues.append(f"检测到 {black_cnt} 处黑屏(>1.2s)")
+        if silence_cnt > 0:
+            issues.append(f"检测到 {silence_cnt} 处长静音(>3.5s)")
+    except Exception:
+        pass
+
+    return {
+        "passed": len(issues) == 0,
+        "issues": issues,
+        "black_segments": black_cnt,
+        "long_silence_segments": silence_cnt,
+        "freeze_segments": freeze_cnt,
+        "av_drift_sec": av_drift,
+    }
+
+
+def build_clean_raw_pack_zip(
+    input_videos: list[Path],
+    output_zip: Path,
+    width: int = 1080,
+    height: int = 1920,
+    fps: int = 30,
+) -> Path:
+    """
+    Package a Jianying-ready clean raw asset ZIP (no burned subtitles, no top banner, no bottom PNG):
+      - 01_clean_video_1080p.mp4 (concatenated clean 1080x1920 video without overlays)
+      - 02_separated_audio.wav (clean separated audio track)
+      - segments/seg_01.mp4 ... (individual source clips)
+    """
+    ffmpeg = resolve_media_bin("ffmpeg")
+    work_dir = output_zip.parent
+    clean_mp4 = work_dir / "clean_video_1080p.mp4"
+    clean_wav = work_dir / "separated_audio.wav"
+
+    compose_1080p_ad_video(
+        input_videos=input_videos,
+        output_mp4=clean_mp4,
+        video_style="drama",
+        bottom_compliance_png=None,
+        top_banner_png=None,
+        top_banner_text=None,
+        subtitle_lines=None,
+        bgm_file=None,
+        color_filter="none",
+        width=width,
+        height=height,
+        fps=fps,
+    )
+    subprocess.run(
+        [ffmpeg, "-y", "-i", str(clean_mp4), "-vn", "-acodec", "pcm_s16le", "-ar", "44100", str(clean_wav)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(clean_mp4, arcname="01_clean_video_no_sub_no_banner.mp4")
+        if clean_wav.is_file():
+            zf.write(clean_wav, arcname="02_separated_audio.wav")
+        for idx, seg in enumerate(input_videos, start=1):
+            if seg.is_file():
+                zf.write(seg, arcname=f"segments/seg_{idx:02d}.mp4")
+    return output_zip
+
+
 def compose_1080p_ad_video(
     input_videos: list[Path],
     output_mp4: Path,
@@ -423,6 +596,8 @@ def compose_1080p_ad_video(
     top_banner_text: dict[str, str] | None = None,
     subtitle_lines: list[str] | None = None,
     bgm_file: Path | None = None,
+    bgm_second_half_file: Path | None = None,
+    bgm_switch_ratio: float = 0.5,
     bgm_volume: float = 0.18,
     color_filter: str = "warm_clean",
     width: int = 1080,
@@ -483,6 +658,12 @@ def compose_1080p_ad_video(
         bgm_idx = next_idx
         next_idx += 1
 
+    bgm2_idx: int | None = None
+    if bgm_second_half_file is not None and bgm_second_half_file.is_file():
+        cmd.extend(["-stream_loop", "-1", "-i", str(bgm_second_half_file)])
+        bgm2_idx = next_idx
+        next_idx += 1
+
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
     color_expr = FILTER_PRESETS.get(color_filter, "")
@@ -538,11 +719,37 @@ def compose_1080p_ad_video(
     # Ensure clean yuv420p output tag
     filter_parts.append(f"{v_cur}format=yuv420p[vout]")
 
-    # Audio mixing with categorized BGM
-    if bgm_idx is not None:
-        vol = max(0.05, min(0.8, float(bgm_volume)))
+    # Audio mixing with categorized single or two-segment BGM (first half + second half switch)
+    vol = max(0.05, min(0.8, float(bgm_volume)))
+    if bgm_idx is not None and bgm2_idx is not None:
+        eff_dur = max(total_dur, 2.0)
+        ratio = max(0.2, min(0.8, float(bgm_switch_ratio)))
+        split_s = round(max(eff_dur * ratio, 0.8), 2)
+        rem_s = round(max(eff_dur - split_s + 1.0, 1.0), 2)
+        fade_d = min(0.5, split_s / 3.0)
+        fade_out_st = max(0.0, round(split_s - fade_d, 2))
+        filter_parts.append(
+            f"[{bgm_idx}:a]atrim=0:{split_s},asetpts=PTS-STARTPTS,"
+            f"aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"afade=t=out:st={fade_out_st}:d={fade_d:.2f},volume={vol:.2f}[abgm1]"
+        )
+        filter_parts.append(
+            f"[{bgm2_idx}:a]atrim=0:{rem_s},asetpts=PTS-STARTPTS,"
+            f"aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"afade=t=in:st=0:d={fade_d:.2f},volume={vol:.2f}[abgm2]"
+        )
+        filter_parts.append("[abgm1][abgm2]concat=n=2:v=0:a=1[abgm]")
+        filter_parts.append(f"{a_main}[abgm]amix=inputs=2:duration=first:dropout_transition=2[aout]")
+        a_map = "[aout]"
+    elif bgm_idx is not None:
         filter_parts.append(
             f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={vol:.2f}[abgm]"
+        )
+        filter_parts.append(f"{a_main}[abgm]amix=inputs=2:duration=first:dropout_transition=2[aout]")
+        a_map = "[aout]"
+    elif bgm2_idx is not None:
+        filter_parts.append(
+            f"[{bgm2_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={vol:.2f}[abgm]"
         )
         filter_parts.append(f"{a_main}[abgm]amix=inputs=2:duration=first:dropout_transition=2[aout]")
         a_map = "[aout]"

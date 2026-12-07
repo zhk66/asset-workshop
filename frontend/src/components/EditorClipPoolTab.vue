@@ -4,8 +4,8 @@
       type="info"
       show-icon
       :closable="false"
-      title="产线 A：单剪 / 420p 短片池（按「派单运营」物理强隔离，严禁跨运营混用）"
-      description="先选定派单运营，再通过「通道 1：系统内 420p 一键生成（15/20/25/30s，≤1.5元/15s）」或「通道 2：外部上传」归入该运营专属池。"
+      title="产线 A：单剪 / 480p 短片池（按「派单运营」物理强隔离 · 口型同步普通话 · 每日 30 条 AI 额度熔断）"
+      description="先选定派单运营，再通过「通道 1：系统内 480p 一键生成（5/10/15/20/25s，≤1.5元/15s）」或「通道 2：外部上传」归入该运营专属池。"
       style="margin-bottom: 14px"
     />
 
@@ -18,32 +18,38 @@
         <el-input v-model="productName" placeholder="产品名（如：冰冰瘦）" style="width: 180px" clearable @change="loadPool" />
         <el-button @click="loadPool">刷新池内素材</el-button>
       </div>
-      <el-tag type="primary" size="small">当前运营池素材：{{ poolClips.length }} 条</el-tag>
+      <div style="display: flex; gap: 8px; align-items: center">
+        <el-tag :type="quota.remaining <= 3 ? 'danger' : 'warning'" size="small">
+          今日 AI 额度：已用 {{ quota.used_today }} / {{ quota.daily_limit }} 条
+        </el-tag>
+        <el-tag type="primary" size="small">当前运营池素材：{{ poolClips.length }} 条</el-tag>
+      </div>
     </div>
 
     <el-row :gutter="14" style="margin-bottom: 14px">
-      <!-- 通道 1：系统内 420p 一键生成 -->
+      <!-- 通道 1：系统内 480p 一键生成 -->
       <el-col :span="12">
         <el-card shadow="never">
           <template #header>
             <div class="head-row">
-              <strong>通道 1：系统内按提示词一键生成 420p 短片</strong>
+              <strong>通道 1：系统内按提示词一键生成 480p 短片（口型同步 · 普通话）</strong>
               <el-tag size="small" type="success">预估成本 ≤ ¥{{ ((genForm.duration_bucket / 15) * 1.5).toFixed(1) }}</el-tag>
             </div>
           </template>
           <el-form :model="genForm" label-width="86px" size="small">
             <el-row :gutter="10">
-              <el-col :span="12">
+              <el-col :span="14">
                 <el-form-item label="时长档位">
                   <el-radio-group v-model="genForm.duration_bucket">
-                    <el-radio-button :value="15">15s</el-radio-button>
+                    <el-radio-button :value="5">5s</el-radio-button>
+                    <el-radio-button :value="10">10s</el-radio-button>
+                    <el-radio-button :value="15">15s内</el-radio-button>
                     <el-radio-button :value="20">20s</el-radio-button>
                     <el-radio-button :value="25">25s</el-radio-button>
-                    <el-radio-button :value="30">30s</el-radio-button>
                   </el-radio-group>
                 </el-form-item>
               </el-col>
-              <el-col :span="12">
+              <el-col :span="10">
                 <el-form-item label="所属产品" required>
                   <el-input v-model="genForm.product_name" placeholder="与分单项目一致" />
                 </el-form-item>
@@ -54,11 +60,11 @@
                 v-model="genForm.prompt"
                 type="textarea"
                 :rows="3"
-                placeholder="粘贴运营分单表里的反推提示词（自动按 420p 9:16 防走形规范生成入池）"
+                placeholder="粘贴运营分单表里的反推提示词（自动按 480p 9:16 口型同步/普通话/防走形规范生成入池）"
               />
             </el-form-item>
             <el-button type="primary" :loading="generating" :disabled="!selectedOperatorId" @click="runGenerate420p">
-              一键生成 420p 入该运营池
+              一键生成 480p 入该运营池
             </el-button>
           </el-form>
         </el-card>
@@ -146,11 +152,12 @@ const operators = ref<any[]>([]);
 const selectedOperatorId = ref<number | null>(null);
 const productName = ref("");
 const poolClips = ref<any[]>([]);
+const quota = reactive({ used_today: 0, daily_limit: 30, remaining: 30 });
 
 const generating = ref(false);
 const genForm = reactive({
   product_name: "",
-  duration_bucket: 15 as 15 | 20 | 25 | 30,
+  duration_bucket: 15 as 5 | 10 | 15 | 20 | 25,
   prompt: "",
 });
 
@@ -159,14 +166,26 @@ const uploadFiles = ref<File[]>([]);
 const upForm = reactive({
   product_name: "",
   clip_kind: "short_clip" as "short_clip" | "digital_human",
-  duration_bucket: 15 as 15 | 20 | 25 | 30 | 60 | 80,
+  duration_bucket: 15 as 5 | 10 | 15 | 20 | 25 | 30 | 60 | 80,
 });
 
 const previewDialog = ref(false);
 const previewUrl = ref("");
 
+async function loadQuota() {
+  try {
+    const q = await apiRequest<any>("/studio/quota");
+    quota.used_today = q.used_today || 0;
+    quota.daily_limit = q.daily_limit || 30;
+    quota.remaining = q.remaining ?? 30;
+  } catch {
+    // ignore
+  }
+}
+
 async function loadOperators() {
   operators.value = await apiRequest<any[]>("/studio/operators");
+  await loadQuota();
   if (!selectedOperatorId.value && operators.value.length) {
     selectedOperatorId.value = operators.value[0].id;
     await loadPool();
@@ -188,7 +207,7 @@ async function runGenerate420p() {
   }
   generating.value = true;
   try {
-    const created = await apiRequest<any>("/studio/pool/generate-420p", {
+    const created = await apiRequest<any>("/studio/pool/generate-480p", {
       method: "POST",
       body: JSON.stringify({
         operator_id: selectedOperatorId.value,
@@ -197,9 +216,9 @@ async function runGenerate420p() {
         prompt: genForm.prompt,
       }),
     });
-    ElMessage.success(`已生成 420p 短片 #${created.id}（${created.duration_sec}s）归入该运营池`);
+    ElMessage.success(`已生成 480p 短片 #${created.id}（${created.duration_sec}s）归入该运营池`);
     genForm.prompt = "";
-    await loadPool();
+    await Promise.all([loadPool(), loadQuota()]);
   } catch (err: any) {
     ElMessage.error(err?.detail || "生成失败");
   } finally {

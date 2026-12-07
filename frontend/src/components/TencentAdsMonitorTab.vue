@@ -1,26 +1,36 @@
 <template>
   <div class="ads-monitor">
-    <!-- Data-Dense Dashboard KPI Summary Strip (4 Transition Alerts) -->
+    <!-- Data-Dense Dashboard KPI Summary Strip (7 Transition Alerts) -->
     <div class="kpi-strip">
       <div class="kpi-card kpi-danger">
-        <div class="kpi-label">P0 主体拒审红灯（驳回率 &gt; 30%）</div>
+        <div class="kpi-label">① P0 主体拒审红灯（&gt; 30%）</div>
         <div class="kpi-value">{{ alertsSummary?.p0_subject_count ?? 0 }} 个主体</div>
         <div class="kpi-sub">总拒审 {{ rejTotal }} 条 · Top: {{ topReasonLabel }}</div>
       </div>
       <div class="kpi-card kpi-warning">
-        <div class="kpi-label">ROI 低于保本线预警</div>
+        <div class="kpi-label">② ROI 低于保本线预警</div>
         <div class="kpi-value">{{ alertsSummary?.roi_below_count ?? 0 }} 条创意</div>
-        <div class="kpi-sub">默认保本线 {{ alertsSummary?.default_break_even_roi ?? 1.5 }}（可按我的产品库配置）</div>
+        <div class="kpi-sub">默认保本线 {{ alertsSummary?.default_break_even_roi ?? 1.5 }}</div>
       </div>
       <div class="kpi-card kpi-success">
-        <div class="kpi-label">起量爆款（日耗 ≥ ¥3000）</div>
+        <div class="kpi-label">③ 起量爆款（日耗 ≥ ¥3000）</div>
         <div class="kpi-value">{{ alertsSummary?.hot_over_3000_count ?? 0 }} 条</div>
-        <div class="kpi-sub">当前页平均 ROI {{ avgMetricsRoi.toFixed(2) }} · 支持一键裂变分单</div>
+        <div class="kpi-sub">均 ROI {{ avgMetricsRoi.toFixed(2) }} · 一键裂变</div>
       </div>
-      <div class="kpi-card kpi-primary">
-        <div class="kpi-label">当前页累计消耗</div>
-        <div class="kpi-value">¥ {{ totalMetricsCost.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</div>
-        <div class="kpi-sub">已监控 {{ metTotal }} 条投放创意 · {{ autoRefresh ? "30s 自动轮询" : "手动刷新" }}</div>
+      <div class="kpi-card kpi-danger">
+        <div class="kpi-label">⑤ 账户余额 &lt; 2 日均耗</div>
+        <div class="kpi-value">{{ alertsSummary?.low_balance_count ?? 0 }} 个账户</div>
+        <div class="kpi-sub">防止欠费停投（点上方录入余额）</div>
+      </div>
+      <div class="kpi-card kpi-warning">
+        <div class="kpi-label">⑥ 今日限单上限核对</div>
+        <div class="kpi-value">{{ alertsSummary?.daily_cap_count ?? 0 }} 个预警</div>
+        <div class="kpi-sub">单日转化 ≥ 85% 限单即亮黄</div>
+      </div>
+      <div class="kpi-card kpi-danger">
+        <div class="kpi-label">⑦ 日消耗环比 ±50% P0</div>
+        <div class="kpi-value">{{ alertsSummary?.spend_fluctuation_count ?? 0 }} 个波动</div>
+        <div class="kpi-sub">监控 {{ metTotal }} 条 · 累计 ¥{{ totalMetricsCost.toLocaleString("zh-CN", { maximumFractionDigits: 0 }) }}</div>
       </div>
     </div>
 
@@ -56,6 +66,9 @@
         </el-button>
         <el-button type="warning" size="small" plain @click="openGuardrails">
           查看生成必读合规红线文件（自动去重）
+        </el-button>
+        <el-button type="primary" size="small" plain @click="acctDialog = true">
+          维护账户余额与限单上限（驱动预警⑤⑥）
         </el-button>
       </div>
     </div>
@@ -249,7 +262,117 @@
           </div>
         </el-card>
       </el-tab-pane>
+
+      <!-- 4. 运营 & 剪辑消耗与 ROI 双榜单（点人下钻明细） -->
+      <el-tab-pane label="消耗与 ROI 双榜单（运营榜 / 剪辑榜点人下钻）" name="leaderboards">
+        <div class="toolbar-row">
+          <div class="filters">
+            <el-radio-group v-model="boardRole" size="small">
+              <el-radio-button value="operator">运营消耗与 ROI 榜</el-radio-button>
+              <el-radio-button value="editor">剪辑消耗与 ROI 榜</el-radio-button>
+            </el-radio-group>
+            <el-tag size="small" type="info">当前数据范围：{{ leaderboards.group_scope || "全公司" }}</el-tag>
+            <el-button size="small" @click="loadLeaderboards">刷新榜单</el-button>
+          </div>
+        </div>
+        <el-table :data="activeLeaderboardRows" size="small" stripe>
+          <el-table-column type="index" label="排名" width="60" />
+          <el-table-column prop="group_name" label="所属小组" width="110" />
+          <el-table-column prop="display_name" :label="boardRole === 'operator' ? '运营姓名' : '剪辑姓名'" width="130" />
+          <el-table-column prop="asset_count" label="关联投放素材数" width="125" />
+          <el-table-column prop="total_cost" label="累计消耗(元)" width="125" sortable />
+          <el-table-column prop="total_revenue" label="累计流水(元)" width="125" />
+          <el-table-column prop="conversions" label="累计转化" width="95" />
+          <el-table-column label="综合 ROI" width="100" sortable prop="roi">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.roi >= 1.5 ? 'success' : 'warning'">{{ row.roi }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="明细下钻" width="120">
+            <template #default="{ row }">
+              <el-button link type="primary" size="small" @click="openPersonDetail(boardRole, row.user_id)">
+                查看消耗/ROI明细
+              </el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </el-tab-pane>
+
+      <!-- 5. 剪辑产能与质量绩效统计（按小组/个人日周月导出） -->
+      <el-tab-pane label="剪辑绩效统计与导出（单剪≥30/天 · 1=10混拼 · 返工/过审率）" name="editor_perf">
+        <div class="toolbar-row">
+          <div class="filters">
+            <el-radio-group v-model="perfPeriod" size="small" @change="loadEditorPerf">
+              <el-radio-button value="day">今日</el-radio-button>
+              <el-radio-button value="week">近 7 天（周）</el-radio-button>
+              <el-radio-button value="month">近 30 天（月）</el-radio-button>
+            </el-radio-group>
+            <el-button size="small" @click="loadEditorPerf">刷新</el-button>
+            <el-button size="small" type="success" @click="exportEditorPerfCsv">导出 CSV / Excel</el-button>
+          </div>
+        </div>
+        <el-table :data="editorPerfItems" size="small" stripe>
+          <el-table-column prop="group_name" label="小组" width="100" />
+          <el-table-column prop="editor_name" label="剪辑姓名" width="110" />
+          <el-table-column label="单剪短片数 (日均≥30)" width="165">
+            <template #default="{ row }">
+              {{ row.single_clips_count }} 条
+              <el-tag size="small" :type="row.meets_daily_30_target ? 'success' : 'warning'" style="margin-left: 4px">
+                日均 {{ row.daily_avg_clips }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="交付数 / 折算混拼(1=10)" width="170">
+            <template #default="{ row }">
+              {{ row.delivered_outputs_count }} 个（= <strong>{{ row.remix_equivalent_count }}</strong> 条混拼）
+            </template>
+          </el-table-column>
+          <el-table-column label="返工次数 / 返工率" width="145">
+            <template #default="{ row }">
+              {{ row.rework_count }} 次（{{ (row.rework_rate * 100).toFixed(1) }}%）
+            </template>
+          </el-table-column>
+          <el-table-column label="过审率 (过审/总量)" width="150">
+            <template #default="{ row }">
+              {{ row.audit_passed_count }}/{{ row.audit_total }}（{{ (row.pass_rate * 100).toFixed(1) }}%）
+            </template>
+          </el-table-column>
+          <el-table-column label="近期返工原因" min-width="200" show-overflow-tooltip>
+            <template #default="{ row }">{{ (row.rework_reasons || []).join("；") || "-" }}</template>
+          </el-table-column>
+        </el-table>
+      </el-tab-pane>
     </el-tabs>
+
+    <!-- 榜单点人下钻明细弹窗 -->
+    <el-dialog v-model="personDetailDialog" :title="`${personDetail?.display_name || ''}（${personDetail?.group_name || ''}）消耗与 ROI 明细`" width="740px">
+      <div v-if="personDetail" style="margin-bottom: 10px; font-size: 13px">
+        累计消耗 <strong>¥{{ personDetail.total_cost }}</strong> · 累计流水 <strong>¥{{ personDetail.total_revenue }}</strong> · 综合 ROI <strong>{{ personDetail.roi }}</strong>
+      </div>
+      <el-table :data="personDetail?.items || []" size="small" stripe>
+        <el-table-column prop="asset_id" label="素材ID" width="75" />
+        <el-table-column prop="title" label="成片名称" min-width="190" show-overflow-tooltip />
+        <el-table-column prop="product_name" label="产品" width="110" />
+        <el-table-column prop="cost" label="消耗(元)" width="95" />
+        <el-table-column prop="conversions" label="转化" width="75" />
+        <el-table-column prop="roi" label="ROI" width="80" />
+        <el-table-column prop="latest_date" label="最近数据日" width="105" />
+      </el-table>
+    </el-dialog>
+
+    <!-- 维护账户余额与限单上限弹窗 -->
+    <el-dialog v-model="acctDialog" title="维护投放账户余额与今日限单上限（驱动预警 ⑤⑥）" width="460px">
+      <el-form :model="acctForm" label-width="115px" size="small">
+        <el-form-item label="账户 UID" required><el-input v-model="acctForm.external_account_id" placeholder="如：40118822" /></el-form-item>
+        <el-form-item label="账户名称" required><el-input v-model="acctForm.account_name" placeholder="如：大健康主户01" /></el-form-item>
+        <el-form-item label="当前余额(元)"><el-input-number v-model="acctForm.balance_yuan" :min="0" :step="500" style="width: 100%" /></el-form-item>
+        <el-form-item label="今日限单上限"><el-input-number v-model="acctForm.daily_order_cap" :min="0" :step="10" style="width: 100%" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="acctDialog = false">取消</el-button>
+        <el-button type="primary" :loading="savingAcct" @click="saveAccountHealth">保存并刷新 7 大预警</el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="trendDialog" :title="`单条创意消耗趋势 · ${trendCreativeId}`" width="640px">
       <div ref="trendChartEl" style="width: 100%; height: 320px" />
@@ -530,6 +653,91 @@ function toggleAutoRefresh(enabled: boolean) {
   }
 }
 
+const boardRole = ref<"operator" | "editor">("operator");
+const leaderboards = ref<any>({ operator_leaderboard: [], editor_leaderboard: [], group_scope: "" });
+const activeLeaderboardRows = computed(() =>
+  boardRole.value === "operator" ? leaderboards.value.operator_leaderboard || [] : leaderboards.value.editor_leaderboard || []
+);
+const personDetailDialog = ref(false);
+const personDetail = ref<any | null>(null);
+
+const perfPeriod = ref<"day" | "week" | "month">("week");
+const editorPerfItems = ref<any[]>([]);
+
+const acctDialog = ref(false);
+const savingAcct = ref(false);
+const acctForm = reactive({
+  external_account_id: "",
+  account_name: "",
+  balance_yuan: 5000,
+  daily_order_cap: 100,
+});
+
+async function loadLeaderboards() {
+  try {
+    leaderboards.value = await apiRequest<any>("/ads/leaderboards");
+  } catch {
+    // ignore
+  }
+}
+
+async function openPersonDetail(role: "operator" | "editor", userId: number) {
+  try {
+    personDetail.value = await apiRequest<any>(`/ads/leaderboards/detail?person_role=${role}&user_id=${userId}`);
+    personDetailDialog.value = true;
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "加载明细失败");
+  }
+}
+
+async function loadEditorPerf() {
+  try {
+    const res = await apiRequest<any>(`/ads/editor-performance?period=${perfPeriod.value}`);
+    editorPerfItems.value = res.items || [];
+  } catch {
+    // ignore
+  }
+}
+
+async function exportEditorPerfCsv() {
+  try {
+    const token = localStorage.getItem("aw_token") || "";
+    const resp = await fetch(`/api/v1/ads/editor-performance?period=${perfPeriod.value}&download=true`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) throw new Error("导出失败");
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `editor_performance_${perfPeriod.value}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  } catch (err: any) {
+    ElMessage.error(err?.message || "导出 CSV 失败");
+  }
+}
+
+async function saveAccountHealth() {
+  if (!acctForm.external_account_id.trim() || !acctForm.account_name.trim()) {
+    ElMessage.warning("请填写账户 UID 和账户名称");
+    return;
+  }
+  savingAcct.value = true;
+  try {
+    await apiRequest("/ads/accounts/upsert", { method: "POST", body: JSON.stringify(acctForm) });
+    ElMessage.success("账户余额与限单上限已更新");
+    acctDialog.value = false;
+    await loadAlertsSummary();
+  } catch (err: any) {
+    ElMessage.error(err?.detail || "保存失败");
+  } finally {
+    savingAcct.value = false;
+  }
+}
+
 async function loadAlertsSummary() {
   try {
     alertsSummary.value = await apiRequest<any>("/ads/alerts-summary");
@@ -539,7 +747,7 @@ async function loadAlertsSummary() {
 }
 
 onMounted(async () => {
-  await Promise.all([loadRejections(), loadMetrics(), loadAlertsSummary()]);
+  await Promise.all([loadRejections(), loadMetrics(), loadAlertsSummary(), loadLeaderboards(), loadEditorPerf()]);
 });
 
 onBeforeUnmount(() => {
@@ -552,8 +760,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .kpi-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
   margin-bottom: 14px;
 }
 .kpi-card {

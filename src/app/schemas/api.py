@@ -15,6 +15,8 @@ class UserOut(BaseModel):
     username: str
     display_name: str
     role: str
+    group_name: str = "运营一组"
+    ai_daily_quota_limit: int = 30
     is_active: bool
 
     model_config = {"from_attributes": True}
@@ -31,11 +33,15 @@ class UserCreateRequest(BaseModel):
     display_name: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=6, max_length=128)
     role: Literal["admin", "operator", "editor"] = "editor"
+    group_name: str = Field(default="运营一组", min_length=1, max_length=64)
+    ai_daily_quota_limit: int = Field(default=30, ge=1, le=500)
 
 
 class UserUpdateRequest(BaseModel):
     display_name: str | None = None
     role: Literal["admin", "operator", "editor"] | None = None
+    group_name: str | None = Field(default=None, min_length=1, max_length=64)
+    ai_daily_quota_limit: int | None = Field(default=None, ge=1, le=500)
     is_active: bool | None = None
 
 

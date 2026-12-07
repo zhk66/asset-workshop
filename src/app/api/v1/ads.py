@@ -1,15 +1,20 @@
-from datetime import date, datetime, timezone
+import csv
+from datetime import date, datetime, timedelta, timezone
+import io
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import require_roles
-from app.models.ad import AdDailyMetric, AdRejectLog
+from app.core.security import get_current_user, require_roles
+from app.models.ad import AdAccount, AdDailyMetric, AdRejectLog
+from app.models.asset import Asset, AssetType
 from app.models.auth import Team, User, UserRole
-from app.models.workflow_v2 import OperatorProduct
+from app.models.workflow_v2 import DispatchAssignment, DispatchOrder, OperatorProduct, ProductMaster
+from app.services.notifications import create_and_push_notification, get_team_admin_ids
 from app.services.tencent_ads import (
     build_and_archive_daily_report,
     import_tencent_metrics_csv,
@@ -503,6 +508,88 @@ async def get_operator_four_alerts(
         for r in tr_res.all()
     ]
 
+    # 5. Alert #5 (Account Balance < 2-day avg spend) & #6 (Daily Order Cap Check)
+    acct_rows = list(
+        (
+            await db.execute(
+                select(AdAccount).where(AdAccount.team_id == current_user.team_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    daily_acct_res = await db.execute(
+        select(
+            AdDailyMetric.account_uid,
+            AdDailyMetric.stat_date,
+            func.sum(AdDailyMetric.cost).label("day_cost"),
+            func.sum(AdDailyMetric.conversions).label("day_conv"),
+        )
+        .where(AdDailyMetric.team_id == current_user.team_id)
+        .group_by(AdDailyMetric.account_uid, AdDailyMetric.stat_date)
+        .order_by(AdDailyMetric.account_uid.asc(), AdDailyMetric.stat_date.desc())
+    )
+    acct_day_series: dict[str, list[tuple[date, float, int]]] = {}
+    for r in daily_acct_res.all():
+        uid_k = r.account_uid or "未知账户"
+        acct_day_series.setdefault(uid_k, []).append(
+            (r.stat_date, float(r.day_cost or 0), int(r.day_conv or 0))
+        )
+
+    low_balance_accounts: list[dict] = []
+    daily_cap_alerts: list[dict] = []
+    for ac in acct_rows:
+        series = acct_day_series.get(ac.external_account_id, [])
+        recent_costs = [c for _, c, _ in series[:7] if c > 0]
+        avg_daily_cost = round(sum(recent_costs) / len(recent_costs), 2) if recent_costs else 0.0
+        if avg_daily_cost > 0 and ac.balance_yuan < avg_daily_cost * 2.0:
+            low_balance_accounts.append(
+                {
+                    "account_uid": ac.external_account_id,
+                    "account_name": ac.account_name,
+                    "balance_yuan": round(float(ac.balance_yuan), 2),
+                    "avg_daily_cost": avg_daily_cost,
+                    "days_remaining": round(float(ac.balance_yuan) / avg_daily_cost, 2),
+                }
+            )
+        if ac.daily_order_cap > 0 and series:
+            latest_date, _, latest_conv = series[0]
+            ratio = round(latest_conv / ac.daily_order_cap, 3)
+            if ratio >= 0.85:
+                daily_cap_alerts.append(
+                    {
+                        "account_uid": ac.external_account_id,
+                        "account_name": ac.account_name,
+                        "stat_date": latest_date.isoformat(),
+                        "today_orders": latest_conv,
+                        "daily_order_cap": ac.daily_order_cap,
+                        "cap_ratio": ratio,
+                        "exceeded": latest_conv >= ac.daily_order_cap,
+                    }
+                )
+
+    # 7. Alert #7: Day-over-day spend fluctuation >= +-50% (P0)
+    spend_fluctuation_p0: list[dict] = []
+    for uid_k, series in acct_day_series.items():
+        if len(series) >= 2:
+            d_cur, c_cur, _ = series[0]
+            d_prev, c_prev, _ = series[1]
+            if c_prev > 0:
+                change_ratio = round((c_cur - c_prev) / c_prev, 4)
+                if abs(change_ratio) >= 0.50:
+                    spend_fluctuation_p0.append(
+                        {
+                            "account_uid": uid_k,
+                            "latest_date": d_cur.isoformat(),
+                            "prev_date": d_prev.isoformat(),
+                            "latest_cost": round(c_cur, 2),
+                            "prev_cost": round(c_prev, 2),
+                            "change_ratio": change_ratio,
+                            "direction": "暴涨" if change_ratio > 0 else "暴跌",
+                        }
+                    )
+    spend_fluctuation_p0.sort(key=lambda x: abs(x["change_ratio"]), reverse=True)
+
     return {
         "default_break_even_roi": default_break_even,
         "roi_below_count": len(roi_below_line),
@@ -512,4 +599,448 @@ async def get_operator_four_alerts(
         "hot_over_3000_count": len(hot_creatives),
         "hot_creatives_over_3000": hot_creatives[:10],
         "top_reject_reasons": top_reasons,
+        "low_balance_count": len(low_balance_accounts),
+        "low_balance_accounts": low_balance_accounts[:10],
+        "daily_cap_count": len(daily_cap_alerts),
+        "daily_cap_alerts": daily_cap_alerts[:10],
+        "spend_fluctuation_count": len(spend_fluctuation_p0),
+        "spend_fluctuation_p0": spend_fluctuation_p0[:10],
     }
+
+
+class AdAccountUpsertRequest(BaseModel):
+    external_account_id: str = Field(min_length=1, max_length=64)
+    account_name: str = Field(min_length=1, max_length=128)
+    balance_yuan: float = Field(default=0.0, ge=0.0)
+    daily_order_cap: int = Field(default=0, ge=0)
+
+
+@router.get("/accounts")
+async def list_ad_accounts(
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    rows = (
+        await db.execute(
+            select(AdAccount).where(AdAccount.team_id == current_user.team_id).order_by(AdAccount.id.desc())
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": a.id,
+            "external_account_id": a.external_account_id,
+            "account_name": a.account_name,
+            "balance_yuan": a.balance_yuan,
+            "daily_order_cap": a.daily_order_cap,
+            "status": a.status,
+        }
+        for a in rows
+    ]
+
+
+@router.post("/accounts/upsert")
+async def upsert_ad_account_health(
+    payload: AdAccountUpsertRequest,
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Maintain advertiser account balance & daily order cap (drives Alerts #5 & #6 prior to live API v3)."""
+    res = await db.execute(
+        select(AdAccount).where(
+            AdAccount.team_id == current_user.team_id,
+            AdAccount.platform == "tencent_ads",
+            AdAccount.external_account_id == payload.external_account_id.strip(),
+        )
+    )
+    ac = res.scalar_one_or_none()
+    if ac is None:
+        ac = AdAccount(
+            team_id=current_user.team_id,
+            platform="tencent_ads",
+            external_account_id=payload.external_account_id.strip(),
+            account_name=payload.account_name.strip(),
+            balance_yuan=payload.balance_yuan,
+            daily_order_cap=payload.daily_order_cap,
+        )
+        db.add(ac)
+    else:
+        ac.account_name = payload.account_name.strip()
+        ac.balance_yuan = payload.balance_yuan
+        ac.daily_order_cap = payload.daily_order_cap
+    await db.commit()
+    await db.refresh(ac)
+    return {
+        "id": ac.id,
+        "external_account_id": ac.external_account_id,
+        "account_name": ac.account_name,
+        "balance_yuan": ac.balance_yuan,
+        "daily_order_cap": ac.daily_order_cap,
+    }
+
+
+async def _collect_attributed_asset_metrics(
+    db: AsyncSession,
+    team_id: int,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> list[dict]:
+    """Attribute AdDailyMetric rows via Asset + DispatchAssignment + DispatchOrder to Editor & Operator."""
+    filters = [AdDailyMetric.team_id == team_id, AdDailyMetric.asset_id.is_not(None)]
+    if start_date:
+        filters.append(AdDailyMetric.stat_date >= start_date)
+    if end_date:
+        filters.append(AdDailyMetric.stat_date <= end_date)
+
+    m_res = await db.execute(
+        select(
+            AdDailyMetric.asset_id,
+            func.sum(AdDailyMetric.cost).label("cost"),
+            func.sum(AdDailyMetric.revenue).label("revenue"),
+            func.sum(AdDailyMetric.conversions).label("conversions"),
+            func.avg(AdDailyMetric.roi).label("avg_roi"),
+            func.max(AdDailyMetric.stat_date).label("latest_date"),
+        )
+        .where(*filters)
+        .group_by(AdDailyMetric.asset_id)
+    )
+    m_rows = m_res.all()
+    if not m_rows:
+        return []
+
+    asset_ids = [int(r.asset_id) for r in m_rows if r.asset_id is not None]
+    assets_map = {
+        a.id: a
+        for a in (await db.execute(select(Asset).where(Asset.id.in_(asset_ids)))).scalars().all()
+    }
+    assigns = list(
+        (
+            await db.execute(
+                select(DispatchAssignment).where(
+                    DispatchAssignment.team_id == team_id,
+                    DispatchAssignment.output_asset_id.in_(asset_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    order_ids = list({a.order_id for a in assigns})
+    orders_map = (
+        {
+            o.id: o
+            for o in (await db.execute(select(DispatchOrder).where(DispatchOrder.id.in_(order_ids)))).scalars().all()
+        }
+        if order_ids
+        else {}
+    )
+    assign_by_asset = {a.output_asset_id: a for a in assigns if a.output_asset_id}
+
+    users_map = {
+        u.id: u
+        for u in (await db.execute(select(User).where(User.team_id == team_id))).scalars().all()
+    }
+
+    records: list[dict] = []
+    for r in m_rows:
+        aid = int(r.asset_id)
+        asset = assets_map.get(aid)
+        if not asset:
+            continue
+        assign = assign_by_asset.get(aid)
+        order = orders_map.get(assign.order_id) if assign else None
+        tags = asset.tags or {}
+        editor_id = assign.editor_id if assign else asset.created_by
+        operator_id = order.operator_id if order else tags.get("pool_operator_id")
+        ed_u = users_map.get(editor_id) if editor_id else None
+        op_u = users_map.get(operator_id) if operator_id else None
+
+        cost = round(float(r.cost or 0), 2)
+        rev = round(float(r.revenue or 0), 2)
+        roi = round(rev / cost, 2) if cost > 0 and rev > 0 else round(float(r.avg_roi or 0), 2)
+        records.append(
+            {
+                "asset_id": aid,
+                "title": asset.title,
+                "product_name": asset.product_name or (order.project_name if order else ""),
+                "editor_id": editor_id,
+                "editor_name": (ed_u.display_name if ed_u else None) or (assign.editor_name if assign else "未知剪辑"),
+                "editor_group": ed_u.group_name if ed_u else "运营一组",
+                "operator_id": operator_id,
+                "operator_name": (op_u.display_name if op_u else None) or (order.operator_name if order else "未知运营"),
+                "operator_group": op_u.group_name if op_u else (order.group_name if order else "运营一组"),
+                "cost": cost,
+                "revenue": rev,
+                "roi": roi,
+                "conversions": int(r.conversions or 0),
+                "latest_date": r.latest_date.isoformat() if r.latest_date else None,
+            }
+        )
+    return records
+
+
+@router.get("/leaderboards")
+async def get_spend_roi_leaderboards(
+    start_date: date | None = None,
+    end_date: date | None = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """
+    Role-scoped Spend & ROI Leaderboards:
+    - Admin: full Operator leaderboard + Editor leaderboard (clickable drill-down).
+    - Operator: own group's leaderboard.
+    - Editor: strictly ONLY their own finished assets' spend & ROI (no other editors / account totals).
+    """
+    records = await _collect_attributed_asset_metrics(
+        db=db, team_id=current_user.team_id, start_date=start_date, end_date=end_date
+    )
+
+    if current_user.role == UserRole.EDITOR.value:
+        mine = [x for x in records if x["editor_id"] == current_user.id]
+        mine.sort(key=lambda x: x["cost"], reverse=True)
+        tot_cost = round(sum(x["cost"] for x in mine), 2)
+        tot_rev = round(sum(x["revenue"] for x in mine), 2)
+        tot_roi = round(tot_rev / tot_cost, 2) if tot_cost > 0 else 0.0
+        return {
+            "role": "editor",
+            "my_summary": {
+                "asset_count": len(mine),
+                "total_cost": tot_cost,
+                "total_revenue": tot_rev,
+                "roi": tot_roi,
+                "conversions": sum(x["conversions"] for x in mine),
+            },
+            "my_assets": mine,
+            "operator_leaderboard": [],
+            "editor_leaderboard": [],
+        }
+
+    scoped = (
+        records
+        if current_user.role == UserRole.ADMIN.value
+        else [x for x in records if x["operator_group"] == current_user.group_name]
+    )
+
+    def _agg(rows: list[dict], id_key: str, name_key: str, grp_key: str) -> list[dict]:
+        bucket: dict[int, dict] = {}
+        for x in rows:
+            uid = x.get(id_key)
+            if not uid:
+                continue
+            item = bucket.setdefault(
+                int(uid),
+                {
+                    "user_id": int(uid),
+                    "display_name": x[name_key],
+                    "group_name": x[grp_key],
+                    "asset_count": 0,
+                    "total_cost": 0.0,
+                    "total_revenue": 0.0,
+                    "conversions": 0,
+                },
+            )
+            item["asset_count"] += 1
+            item["total_cost"] = round(item["total_cost"] + x["cost"], 2)
+            item["total_revenue"] = round(item["total_revenue"] + x["revenue"], 2)
+            item["conversions"] += x["conversions"]
+        out = []
+        for it in bucket.values():
+            it["roi"] = round(it["total_revenue"] / it["total_cost"], 2) if it["total_cost"] > 0 else 0.0
+            out.append(it)
+        out.sort(key=lambda z: z["total_cost"], reverse=True)
+        return out
+
+    return {
+        "role": current_user.role,
+        "group_scope": "全公司" if current_user.role == UserRole.ADMIN.value else current_user.group_name,
+        "operator_leaderboard": _agg(scoped, "operator_id", "operator_name", "operator_group"),
+        "editor_leaderboard": _agg(scoped, "editor_id", "editor_name", "editor_group"),
+    }
+
+
+@router.get("/leaderboards/detail")
+async def get_leaderboard_person_detail(
+    person_role: str = Query(..., pattern="^(operator|editor)$"),
+    user_id: int = Query(...),
+    start_date: date | None = None,
+    end_date: date | None = None,
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Admin (or same-group Operator) drill-down: inspect one operator's or editor's per-asset spend & ROI."""
+    u_res = await db.execute(select(User).where(User.id == user_id, User.team_id == current_user.team_id))
+    target_user = u_res.scalar_one_or_none()
+    if target_user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="成员不存在")
+    if current_user.role == UserRole.OPERATOR.value and target_user.group_name != current_user.group_name:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看其他小组的消耗与 ROI 明细")
+
+    records = await _collect_attributed_asset_metrics(
+        db=db, team_id=current_user.team_id, start_date=start_date, end_date=end_date
+    )
+    key = "operator_id" if person_role == "operator" else "editor_id"
+    items = [x for x in records if x.get(key) == user_id]
+    items.sort(key=lambda x: x["cost"], reverse=True)
+    tot_cost = round(sum(x["cost"] for x in items), 2)
+    tot_rev = round(sum(x["revenue"] for x in items), 2)
+    return {
+        "person_role": person_role,
+        "user_id": target_user.id,
+        "display_name": target_user.display_name,
+        "group_name": target_user.group_name,
+        "total_cost": tot_cost,
+        "total_revenue": tot_rev,
+        "roi": round(tot_rev / tot_cost, 2) if tot_cost > 0 else 0.0,
+        "items": items,
+    }
+
+
+@router.get("/editor-performance")
+async def get_editor_performance_report(
+    period: str = Query(default="week", pattern="^(day|week|month)$"),
+    group_name: str | None = Query(default=None),
+    download: bool = Query(default=False),
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Editor productivity & quality report (by group & individual, day/week/month, CSV exportable):
+      - Single clips count (target >= 30/day)
+      - Delivered outputs count & remix equivalent (1 asset = 10 remixes)
+      - Rework count, rework rate & reasons
+      - Audit pass rate (passed / total)
+    """
+    days_map = {"day": 1, "week": 7, "month": 30}
+    days = days_map[period]
+    since_dt = datetime.now(timezone.utc) - timedelta(days=days)
+
+    u_stmt = select(User).where(
+        User.team_id == current_user.team_id,
+        User.role == UserRole.EDITOR.value,
+        User.is_active.is_(True),
+    )
+    if current_user.role == UserRole.OPERATOR.value:
+        u_stmt = u_stmt.where(User.group_name == current_user.group_name)
+    elif group_name and group_name.strip():
+        u_stmt = u_stmt.where(User.group_name == group_name.strip())
+    editors = list((await db.execute(u_stmt.order_by(User.group_name.asc(), User.id.asc()))).scalars().all())
+    editor_ids = [e.id for e in editors]
+
+    clip_rows = (
+        (
+            await db.execute(
+                select(Asset.created_by, func.count(Asset.id).label("cnt"))
+                .where(
+                    Asset.team_id == current_user.team_id,
+                    Asset.asset_type == AssetType.RAW_CLIP.value,
+                    Asset.created_by.in_(editor_ids),
+                    Asset.created_at >= since_dt,
+                )
+                .group_by(Asset.created_by)
+            )
+        ).all()
+        if editor_ids
+        else []
+    )
+    clip_cnt_map = {int(r.created_by): int(r.cnt or 0) for r in clip_rows if r.created_by}
+
+    assigns = (
+        list(
+            (
+                await db.execute(
+                    select(DispatchAssignment).where(
+                        DispatchAssignment.team_id == current_user.team_id,
+                        DispatchAssignment.editor_id.in_(editor_ids),
+                        DispatchAssignment.updated_at >= since_dt,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if editor_ids
+        else []
+    )
+    assign_by_ed: dict[int, list[DispatchAssignment]] = {eid: [] for eid in editor_ids}
+    for a in assigns:
+        assign_by_ed.setdefault(a.editor_id, []).append(a)
+
+    items: list[dict] = []
+    for ed in editors:
+        ed_assigns = assign_by_ed.get(ed.id, [])
+        single_clips = clip_cnt_map.get(ed.id, 0)
+        daily_avg = round(single_clips / days, 1)
+        delivered = sum(1 for a in ed_assigns if a.progress_status == "completed" or a.submitted_at is not None)
+        remix_equiv = delivered * 10
+        rework_list = [a for a in ed_assigns if a.review_status == "rework"]
+        rework_cnt = len(rework_list)
+        rework_rate = round(rework_cnt / max(delivered + rework_cnt, 1), 4)
+        audited = [a for a in ed_assigns if a.audit_status]
+        passed_cnt = sum(1 for a in audited if a.audit_status in {"passed", "all_passed", "half_passed"})
+        rejected_cnt = sum(1 for a in audited if a.audit_status == "rejected")
+        pass_rate = round(passed_cnt / len(audited), 4) if audited else 0.0
+        items.append(
+            {
+                "editor_id": ed.id,
+                "editor_name": ed.display_name,
+                "group_name": ed.group_name,
+                "ai_daily_quota_limit": ed.ai_daily_quota_limit,
+                "single_clips_count": single_clips,
+                "daily_avg_clips": daily_avg,
+                "meets_daily_30_target": daily_avg >= 30.0,
+                "delivered_outputs_count": delivered,
+                "remix_equivalent_count": remix_equiv,
+                "rework_count": rework_cnt,
+                "rework_rate": rework_rate,
+                "rework_reasons": [a.review_note for a in rework_list if a.review_note][:5],
+                "audit_total": len(audited),
+                "audit_passed_count": passed_cnt,
+                "audit_rejected_count": rejected_cnt,
+                "pass_rate": pass_rate,
+            }
+        )
+
+    if download:
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "所属小组",
+                "剪辑姓名",
+                f"周期({period})单剪短片数",
+                "日均短片(达标线>=30)",
+                "成片交付数",
+                "折算混拼数(1=10)",
+                "返工次数",
+                "返工率",
+                "过审数",
+                "拒审数",
+                "过审率",
+                "返工原因汇总",
+            ]
+        )
+        for it in items:
+            writer.writerow(
+                [
+                    it["group_name"],
+                    it["editor_name"],
+                    it["single_clips_count"],
+                    it["daily_avg_clips"],
+                    it["delivered_outputs_count"],
+                    it["remix_equivalent_count"],
+                    it["rework_count"],
+                    f"{it['rework_rate']*100:.1f}%",
+                    it["audit_passed_count"],
+                    it["audit_rejected_count"],
+                    f"{it['pass_rate']*100:.1f}%",
+                    " | ".join(it["rework_reasons"]),
+                ]
+            )
+        csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="editor_performance_{period}.csv"'},
+        )
+
+    return {"period": period, "days": days, "items": items}

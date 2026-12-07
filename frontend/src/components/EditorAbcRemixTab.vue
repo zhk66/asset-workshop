@@ -18,30 +18,32 @@
         </div>
       </template>
 
-      <el-row :gutter="12" align="bottom">
-        <el-col :span="6">
+      <el-row :gutter="10" align="bottom">
+        <el-col :span="5">
           <div class="field-label">锁定派单运营（严禁混用）</div>
           <el-select v-model="form.operator_id" placeholder="必选派单运营" style="width: 100%" @change="onContextChange">
             <el-option v-for="op in operators" :key="op.id" :label="`${op.display_name} (${op.username})`" :value="op.id" />
           </el-select>
         </el-col>
-        <el-col :span="5">
+        <el-col :span="4">
           <div class="field-label">所属产品名</div>
           <el-input v-model="form.product_name" placeholder="如：冰冰瘦" @change="onContextChange" />
         </el-col>
-        <el-col :span="5">
-          <div class="field-label">目标混剪条数（必填，不填不混拼）</div>
-          <el-input-number
-            v-model="form.target_count"
-            :min="1"
-            :max="20"
-            placeholder="请手填条数"
-            style="width: 100%"
-          />
+        <el-col :span="4">
+          <div class="field-label">目标条数（必填）</div>
+          <el-input-number v-model="form.target_count" :min="1" :max="20" placeholder="手填" style="width: 100%" />
         </el-col>
         <el-col :span="4">
+          <div class="field-label">重复度上限阈值</div>
+          <el-select v-model="form.max_overlap_ratio" style="width: 100%">
+            <el-option :value="0.34" label="严控 ≤ 33%（最多1段同）" />
+            <el-option :value="0.67" label="常规 ≤ 67%（最多2段同）" />
+            <el-option :value="1.0" label="不限重复度（仅顺序不同）" />
+          </el-select>
+        </el-col>
+        <el-col :span="3">
           <div class="field-label">组顺序</div>
-          <el-switch v-model="form.allow_shuffle_order" active-text="允许打乱" inactive-text="固定ABC" />
+          <el-switch v-model="form.allow_shuffle_order" active-text="打乱" inactive-text="固定" />
         </el-col>
         <el-col :span="4">
           <el-button type="primary" plain style="width: 100%" :disabled="!canPreview" :loading="previewing" @click="runPreview">
@@ -49,6 +51,15 @@
           </el-button>
         </el-col>
       </el-row>
+
+      <el-alert
+        v-if="plan?.overlap_warning"
+        type="warning"
+        :title="plan.overlap_warning"
+        show-icon
+        :closable="false"
+        style="margin-top: 10px"
+      />
 
       <!-- ABC 三组可视化结果 -->
       <div v-if="plan" style="margin-top: 14px">
@@ -104,10 +115,31 @@
             </el-form-item>
           </el-col>
           <el-col :span="8">
-            <el-form-item label="勾选分类 BGM">
-              <el-select v-model="form.bgm_track_id" clearable filterable placeholder="不混 BGM 或下拉勾选" style="width: 100%">
+            <el-form-item label="前半段 BGM">
+              <el-select v-model="form.bgm_track_id" clearable filterable placeholder="选前半段(平缓/悬疑)或整片BGM" style="width: 100%">
                 <el-option v-for="b in bgmTracks" :key="b.id" :label="`[${b.category}] ${b.title}`" :value="b.id" />
               </el-select>
+            </el-form-item>
+          </el-col>
+        </el-row>
+
+        <el-row :gutter="14">
+          <el-col :span="8">
+            <el-form-item label="后半段换 BGM">
+              <el-select v-model="form.bgm_second_half_track_id" clearable filterable placeholder="可选：后半段切强节奏促销BGM" style="width: 100%">
+                <el-option v-for="b in bgmTracks" :key="b.id" :label="`[${b.category}] ${b.title}`" :value="b.id" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :span="8">
+            <el-form-item label="BGM 切换位置">
+              <el-slider v-model="form.bgm_switch_ratio" :min="0.2" :max="0.8" :step="0.05" :format-tooltip="(v: number) => `${Math.round(v*100)}%处切换`" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="8">
+            <el-form-item label="自动体检/干净包">
+              <el-checkbox v-model="form.enable_health_gate">体检拦截黑屏/静音</el-checkbox>
+              <el-checkbox v-model="form.include_clean_pack">同步出剪映干净包</el-checkbox>
             </el-form-item>
           </el-col>
         </el-row>
@@ -196,10 +228,26 @@
         <el-table-column label="时长" width="80">
           <template #default="{ row }">{{ row.duration_sec }}s</template>
         </el-table-column>
-        <el-table-column label="操作" width="140">
+        <el-table-column label="自动体检" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.health_check?.passed !== false ? 'success' : 'warning'">
+              {{ row.health_check?.passed !== false ? "体检通过" : "已重拼警告" }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="250">
           <template #default="{ row }">
             <el-button link type="primary" size="small" @click="previewUrl = row.preview_url; previewDialog = true">在线播放</el-button>
-            <a :href="row.download_url" download class="dl-link">本地下载</a>
+            <a :href="row.download_url" download class="dl-link">下载成片</a>
+            <a
+              v-if="row.clean_pack_download_url"
+              :href="row.clean_pack_download_url"
+              download
+              class="dl-link"
+              style="color: #059669"
+            >
+              干净素材包(剪映精修)
+            </a>
           </template>
         </el-table-column>
       </el-table>
@@ -228,10 +276,15 @@ const form = reactive({
   product_name: "",
   target_count: undefined as number | undefined,
   allow_shuffle_order: true,
+  max_overlap_ratio: 0.67,
   video_style: "oral" as "oral" | "drama",
   top_banner_mode: "text" as "none" | "png" | "text",
   top_banner_png_key: "" as string | null,
   bgm_track_id: null as number | null,
+  bgm_second_half_track_id: null as number | null,
+  bgm_switch_ratio: 0.5,
+  enable_health_gate: true,
+  include_clean_pack: true,
 });
 
 const bannerText = reactive({
@@ -309,6 +362,7 @@ async function runPreview() {
         target_count: form.target_count,
         allow_shuffle_order: form.allow_shuffle_order,
         max_total_duration_sec: 180,
+        max_overlap_ratio: form.max_overlap_ratio,
       }),
     });
   } catch (err: any) {
@@ -337,6 +391,7 @@ async function runAbcRemix() {
         target_count: form.target_count,
         allow_shuffle_order: form.allow_shuffle_order,
         max_total_duration_sec: 180,
+        max_overlap_ratio: form.max_overlap_ratio,
         video_style: form.video_style,
         bottom_compliance_png_key: overlays.value?.bottom_compliance_png_key || null,
         top_banner_mode: form.video_style === "oral" ? form.top_banner_mode : "none",
@@ -344,6 +399,10 @@ async function runAbcRemix() {
         top_banner_text: form.video_style === "oral" && form.top_banner_mode === "text" && bannerText.line1.trim() ? bannerText : null,
         subtitle_lines: subLines,
         bgm_track_id: form.bgm_track_id,
+        bgm_second_half_track_id: form.bgm_second_half_track_id,
+        bgm_switch_ratio: form.bgm_switch_ratio,
+        enable_health_gate: form.enable_health_gate,
+        include_clean_pack: form.include_clean_pack,
       }),
     });
     ElMessage.success(`已成功合成 ${result.value.generated_count} 条 1080p 混剪成片！`);

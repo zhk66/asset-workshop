@@ -22,8 +22,35 @@
         <EditorAbcRemixTab />
       </el-tab-pane>
 
-      <el-tab-pane label="共享库：产品空镜 & 分类 BGM" name="shared_lib">
+      <el-tab-pane label="双空镜库 & 分段 BGM 库" name="shared_lib">
         <EditorSharedLibraryTab />
+      </el-tab-pane>
+
+      <el-tab-pane label="我的成片消耗与 ROI" name="my_roi">
+        <el-card shadow="never">
+          <template #header>
+            <div style="display: flex; justify-content: space-between; align-items: center">
+              <strong>我的成片消耗与 ROI（仅展示本人名下成片投放表现）</strong>
+              <el-button size="small" @click="loadMyRoi">刷新数据</el-button>
+            </div>
+          </template>
+          <el-row :gutter="14" style="margin-bottom: 14px">
+            <el-col :span="6"><el-statistic title="已投放成片数" :value="myRoiData.my_summary?.asset_count || 0" /></el-col>
+            <el-col :span="6"><el-statistic title="累计消耗 (元)" :value="myRoiData.my_summary?.total_cost || 0" :precision="2" /></el-col>
+            <el-col :span="6"><el-statistic title="累计转化" :value="myRoiData.my_summary?.conversions || 0" /></el-col>
+            <el-col :span="6"><el-statistic title="综合 ROI" :value="myRoiData.my_summary?.roi || 0" :precision="2" /></el-col>
+          </el-row>
+          <el-table :data="myRoiData.my_assets || []" stripe size="small">
+            <el-table-column prop="asset_id" label="素材ID" width="80" />
+            <el-table-column prop="title" label="成片名称" min-width="200" show-overflow-tooltip />
+            <el-table-column prop="product_name" label="产品" width="120" />
+            <el-table-column prop="operator_name" label="对接运营" width="100" />
+            <el-table-column prop="cost" label="消耗(元)" width="105" />
+            <el-table-column prop="conversions" label="转化" width="80" />
+            <el-table-column prop="roi" label="ROI" width="85" />
+            <el-table-column prop="latest_date" label="最近数据日" width="110" />
+          </el-table>
+        </el-card>
       </el-tab-pane>
       <el-tab-pane label="开放任务大厅（抢单 · 星级高置顶）" name="open_pool">
         <el-table :data="tasks" stripe>
@@ -474,6 +501,15 @@ async function submitEditTask() {
   }
 }
 const assets = ref<any[]>([]);
+const myRoiData = ref<any>({ my_summary: {}, my_assets: [] });
+
+async function loadMyRoi() {
+  try {
+    myRoiData.value = await apiRequest<any>("/ads/leaderboards");
+  } catch {
+    // ignore
+  }
+}
 const assetKeyword = ref("");
 const previewDialog = ref(false);
 const previewUrl = ref("");
@@ -524,6 +560,8 @@ async function onTabChange() {
     await loadTasks();
   } else if (tab.value === "my_assets") {
     await loadAssets();
+  } else if (tab.value === "my_roi") {
+    await loadMyRoi();
   } else if (tab.value === "breakdown") {
     await editorBreakdownRef.value?.reload();
   }

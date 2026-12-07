@@ -83,6 +83,17 @@
           <h1 class="page-title">{{ currentTitle }}</h1>
         </div>
         <div class="user-area">
+          <!-- 全员站内红点提醒 + 飞书双通道消息中心 -->
+          <el-badge
+            :value="unreadNotifCount"
+            :hidden="unreadNotifCount === 0"
+            type="danger"
+          >
+            <el-button size="small" type="primary" plain @click="openNotifDrawer">
+              消息提醒
+            </el-button>
+          </el-badge>
+
           <!-- 运营主管专属：删除审批消息中心 -->
           <el-badge
             v-if="auth.role === 'admin'"
@@ -91,7 +102,7 @@
             type="danger"
           >
             <el-button size="small" type="warning" plain @click="openApprovalDrawer">
-              审批消息
+              删除审批
             </el-button>
           </el-badge>
 
@@ -99,7 +110,7 @@
             <div class="user-avatar">{{ userInitial }}</div>
             <div class="user-meta">
               <span class="user-name">{{ auth.user?.display_name || auth.user?.username }}</span>
-              <span class="user-handle">@{{ auth.user?.username }}</span>
+              <el-tag v-if="auth.user?.group_name" size="small" effect="plain">{{ auth.user.group_name }}</el-tag>
             </div>
           </div>
 
@@ -113,6 +124,43 @@
         </div>
       </el-main>
     </el-container>
+
+    <!-- 站内红点 + 飞书同步消息通知抽屉 -->
+    <el-drawer v-model="notifDrawer" title="消息提醒中心（站内红点 + 飞书同步）" size="460px">
+      <div class="drawer-top">
+        <span style="font-size: 12px; color: #64748b">
+          覆盖 5星特急单、交片待审、打回返工、广审 PNG 审核与批量下载批阅
+        </span>
+        <div style="display: flex; gap: 6px">
+          <el-button size="small" @click="loadNotifications">刷新</el-button>
+          <el-button size="small" type="primary" plain :disabled="unreadNotifCount === 0" @click="markAllRead">
+            全部已读
+          </el-button>
+        </div>
+      </div>
+      <el-empty v-if="notifications.length === 0" description="暂无消息提醒" />
+      <div v-else class="req-list">
+        <div
+          v-for="n in notifications"
+          :key="n.id"
+          class="req-card"
+          :style="n.is_read ? 'background:#f8fafc;border-color:#e2e8f0;opacity:0.8' : ''"
+        >
+          <div class="req-head">
+            <strong>{{ n.title }}</strong>
+            <div style="display: flex; gap: 4px">
+              <el-tag v-if="n.feishu_sent" size="small" type="success" effect="plain">飞书已推</el-tag>
+              <el-tag size="small" :type="n.is_read ? 'info' : 'danger'">{{ n.is_read ? "已读" : "未读" }}</el-tag>
+            </div>
+          </div>
+          <div class="req-reason">{{ n.content }}</div>
+          <div class="req-actions" style="justify-content: space-between; align-items: center">
+            <span style="font-size: 11px; color: #94a3b8">{{ n.created_at?.slice(0, 19).replace("T", " ") }}</span>
+            <el-button v-if="!n.is_read" size="small" link type="primary" @click="markOneRead(n.id)">标为已读</el-button>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
 
     <!-- 主管删除审批消息抽屉 -->
     <el-drawer v-model="approvalDrawer" title="素材删除审批消息（运营主管专属）" size="460px">
@@ -156,21 +204,25 @@ const auth = useAuthStore();
 
 const approvalDrawer = ref(false);
 const deleteRequests = ref<any[]>([]);
+const notifDrawer = ref(false);
+const notifications = ref<any[]>([]);
+const unreadNotifCount = ref(0);
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 
 const operatorMenuItems = [
   { index: "/operator?tab=ads", label: "腾讯广告实时看板" },
-  { index: "/operator?tab=products", label: "我的产品库（独立）" },
+  { index: "/operator?tab=products", label: "两层产品档案 & 大字报库" },
   { index: "/operator?tab=reverse_prompt", label: "爆款反推 & 裂变派单" },
-  { index: "/operator?tab=dispatches", label: "运营分单表" },
+  { index: "/operator?tab=dispatches", label: "运营分单表（按小组隔离）" },
   { index: "/operator?tab=taboos", label: "公用合规禁忌库" },
 ];
 
 const editorMenuItems = [
   { index: "/editor?tab=my_dispatches", label: "我的派单列表（按运营分组）" },
-  { index: "/editor?tab=clip_pool", label: "产线A：单剪 / 420p 短片池" },
+  { index: "/editor?tab=clip_pool", label: "产线A：单剪 / 480p 短片池" },
   { index: "/editor?tab=abc_remix", label: "产线C：同运营 ABC 混剪台" },
-  { index: "/editor?tab=shared_lib", label: "共享库：产品空镜 & 分类 BGM" },
+  { index: "/editor?tab=shared_lib", label: "双空镜库 & 分段 BGM 库" },
+  { index: "/editor?tab=my_roi", label: "我的成片消耗与 ROI" },
 ];
 
 const adminLabMenuItems = [
@@ -226,6 +278,31 @@ const roleTagType = computed(() => {
   return "success";
 });
 
+async function loadNotifications() {
+  try {
+    const res = await apiRequest<{ unread_count: number; items: any[] }>("/governance/notifications?limit=40");
+    unreadNotifCount.value = res.unread_count || 0;
+    notifications.value = res.items || [];
+  } catch {
+    // ignore polling error
+  }
+}
+
+async function openNotifDrawer() {
+  notifDrawer.value = true;
+  await loadNotifications();
+}
+
+async function markOneRead(id: number) {
+  await apiRequest(`/governance/notifications/${id}/read`, { method: "POST" });
+  await loadNotifications();
+}
+
+async function markAllRead() {
+  await apiRequest("/governance/notifications/read-all", { method: "POST" });
+  await loadNotifications();
+}
+
 async function loadDeleteRequests() {
   if (auth.role !== "admin") return;
   try {
@@ -263,10 +340,14 @@ function handleLogout() {
 }
 
 onMounted(() => {
+  loadNotifications();
   if (auth.role === "admin") {
     loadDeleteRequests();
-    pollTimer = setInterval(loadDeleteRequests, 25000);
   }
+  pollTimer = setInterval(() => {
+    loadNotifications();
+    if (auth.role === "admin") loadDeleteRequests();
+  }, 25000);
 });
 
 onBeforeUnmount(() => {

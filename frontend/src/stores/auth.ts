@@ -10,6 +10,8 @@ export interface UserInfo {
   username: string;
   display_name: string;
   role: RoleType;
+  group_name?: string;
+  ai_daily_quota_limit?: number;
   is_active: boolean;
 }
 
@@ -31,7 +33,7 @@ export const useAuthStore = defineStore("auth", () => {
 
   function homePathForRole(r?: RoleType | null): string {
     if (r === "admin" || r === "operator") return "/operator?tab=ads";
-    return "/editor?tab=open_pool";
+    return "/editor?tab=my_dispatches";
   }
 
   async function login(username: string, password: string): Promise<UserInfo> {

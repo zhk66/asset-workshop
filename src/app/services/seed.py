@@ -85,13 +85,13 @@ async def seed_initial_data(db: AsyncSession) -> None:
         await db.flush()
 
     demo_users = [
-        ("admin", "运营主管", UserRole.ADMIN.value, "admin123"),
-        ("operator", "投放运营-小王", UserRole.OPERATOR.value, "operator123"),
-        ("editor1", "剪辑师-小李", UserRole.EDITOR.value, "editor123"),
-        ("editor2", "剪辑师-小张", UserRole.EDITOR.value, "editor123"),
-        ("editor3", "剪辑师-小陈", UserRole.EDITOR.value, "editor123"),
+        ("admin", "运营主管", UserRole.ADMIN.value, "admin123", "运营主管"),
+        ("operator", "投放运营-小王", UserRole.OPERATOR.value, "operator123", "运营一组"),
+        ("editor1", "剪辑师-小李", UserRole.EDITOR.value, "editor123", "运营一组"),
+        ("editor2", "剪辑师-小张", UserRole.EDITOR.value, "editor123", "运营一组"),
+        ("editor3", "剪辑师-小陈", UserRole.EDITOR.value, "editor123", "运营一组"),
     ]
-    for username, display_name, role, raw_pwd in demo_users:
+    for username, display_name, role, raw_pwd, group_name in demo_users:
         u_res = await db.execute(select(User).where(User.username == username))
         if u_res.scalar_one_or_none() is None:
             db.add(
@@ -101,6 +101,7 @@ async def seed_initial_data(db: AsyncSession) -> None:
                     display_name=display_name,
                     password_hash=hash_password(raw_pwd),
                     role=role,
+                    group_name=group_name,
                 )
             )
 

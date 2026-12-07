@@ -49,6 +49,21 @@
         </el-col>
       </el-row>
 
+      <el-row :gutter="10" style="margin-top: 10px">
+        <el-col :span="8">
+          <div class="field-label">产品描述（必写要素）</div>
+          <el-input v-model="revForm.product_desc" placeholder="如：长方盒外观、用法与核心卖点" />
+        </el-col>
+        <el-col :span="8">
+          <div class="field-label">痛点设定（必写要素）</div>
+          <el-input v-model="revForm.pain_point" placeholder="如：久坐腰酸/换季反复困扰" />
+        </el-col>
+        <el-col :span="8">
+          <div class="field-label">环境设定（必写要素）</div>
+          <el-input v-model="revForm.environment_setting" placeholder="如：明亮自然光居家客厅实景" />
+        </el-col>
+      </el-row>
+
       <el-row v-if="revResult" :gutter="14" style="margin-top: 14px">
         <el-col v-if="revResult.trimmed_preview_url" :span="7">
           <div class="field-label">已截取片段预览（{{ revResult.start_sec }}s–{{ revResult.end_sec }}s）</div>
@@ -83,19 +98,27 @@
           </el-select>
         </el-col>
         <el-col :span="4">
-          <div class="field-label">生成提示词数量</div>
+          <div class="field-label">生成模式（先复刻再裂变）</div>
+          <el-select v-model="adaptForm.mode" style="width: 100%">
+            <el-option label="首次复刻（以原片为主）" value="faithful_first" />
+            <el-option label="差异化裂变（自选改维度）" value="differentiated" />
+          </el-select>
+        </el-col>
+        <el-col :span="3">
+          <div class="field-label">数量</div>
           <el-input-number v-model="adaptForm.count" :min="1" :max="12" style="width: 100%" />
         </el-col>
-        <el-col :span="8">
-          <div class="field-label">每条差异化调整维度</div>
-          <el-checkbox-group v-model="adaptForm.vary_dimensions">
+        <el-col :span="7">
+          <div class="field-label">运营自选改动维度（一般改文案）</div>
+          <el-checkbox-group v-model="adaptForm.vary_dimensions" :disabled="adaptForm.mode === 'faithful_first'">
+            <el-checkbox label="文案表达" value="文案表达" />
             <el-checkbox label="人物动作" value="人物动作" />
             <el-checkbox label="拍摄背景" value="拍摄背景" />
             <el-checkbox label="光线环境" value="光线环境" />
             <el-checkbox label="人物形象" value="人物形象" />
           </el-checkbox-group>
         </el-col>
-        <el-col :span="5">
+        <el-col :span="4">
           <el-button
             type="success"
             style="width: 100%"
@@ -103,7 +126,7 @@
             :disabled="!basePrompt.trim() || !adaptForm.product_id"
             @click="runAdapt"
           >
-            一键按产品改词并裂变
+            一键改词裂变
           </el-button>
         </el-col>
       </el-row>
@@ -209,14 +232,18 @@ const revForm = reactive({
   end_sec: 15,
   packaging_noun: "药盒",
   unit_noun: "胶囊",
+  product_desc: "",
+  pain_point: "",
+  environment_setting: "",
 });
 const revResult = ref<any | null>(null);
 const basePrompt = ref("");
 
 const adaptForm = reactive({
   product_id: null as number | null,
+  mode: "faithful_first" as "faithful_first" | "differentiated",
   count: 3,
-  vary_dimensions: ["人物动作", "拍摄背景", "光线环境"],
+  vary_dimensions: ["文案表达"],
 });
 const variants = ref<any[]>([]);
 
@@ -315,6 +342,7 @@ async function runAdapt() {
       body: JSON.stringify({
         base_prompt: basePrompt.value,
         product_id: adaptForm.product_id,
+        mode: adaptForm.mode,
         count: adaptForm.count,
         vary_dimensions: adaptForm.vary_dimensions,
       }),
@@ -347,8 +375,9 @@ function openQuickDispatch(variant: any) {
 }
 
 async function submitQuickDispatch() {
-  if (!dispatchForm.video_link.trim() || !dispatchForm.editor_ids.length) {
-    ElMessage.warning("请填写视频链接并至少指派 1 名剪辑");
+  const linkOptional = ["AI待爆开头", "纯文案开头"].includes(dispatchForm.demand_type);
+  if ((!linkOptional && !dispatchForm.video_link.trim()) || !dispatchForm.editor_ids.length) {
+    ElMessage.warning("请至少指派 1 名本组剪辑（非 AI/纯文案开头需填视频链接）");
     return;
   }
   dispatching.value = true;

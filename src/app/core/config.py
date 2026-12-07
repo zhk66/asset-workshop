@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     demucs_model: str = "htdemucs"
     arq_max_jobs: int = 3
     arq_queue_name: str = "aw:batch_queue"
+    feishu_webhook_url: str = ""
+    idle_warning_hours: int = 48
+    cleanup_retention_days: int = 20
 
 
 @lru_cache

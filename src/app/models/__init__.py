@@ -9,7 +9,10 @@ from app.models.workflow_v2 import (
     ComplianceTaboo,
     DispatchAssignment,
     DispatchOrder,
+    DownloadApprovalRequest,
+    Notification,
     OperatorProduct,
+    ProductMaster,
     SharedBrollClip,
 )
 
@@ -34,10 +37,13 @@ __all__ = [
     "AssetAdBinding",
     "AdDailyMetric",
     "AdRejectLog",
+    "ProductMaster",
     "OperatorProduct",
     "DispatchOrder",
     "DispatchAssignment",
     "ComplianceTaboo",
     "SharedBrollClip",
     "AvatarProfile",
+    "Notification",
+    "DownloadApprovalRequest",
 ]

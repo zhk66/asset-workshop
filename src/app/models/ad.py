@@ -31,6 +31,8 @@ class AdAccount(Base, TimestampMixin):
     platform: Mapped[str] = mapped_column(String(32), default="tencent_ads", nullable=False)
     external_account_id: Mapped[str] = mapped_column(String(64), nullable=False)
     account_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    balance_yuan: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    daily_order_cap: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
 
 

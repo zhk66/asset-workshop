@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.taboos import upsert_dedup_taboo
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
 from app.core.storage import storage
@@ -29,8 +30,11 @@ from app.services.llm_client import (
     is_live_llm_enabled,
 )
 from app.services.media_ffmpeg import run_clip_segment_local
+from app.services.notifications import create_and_push_notification
 
 router = APIRouter(prefix="/dispatches", tags=["dispatch-orders"])
+
+OPTIONAL_LINK_DEMAND_TYPES = {"AI待爆开头", "纯文案开头"}
 
 # Exact 13 Feishu Bitable demand_type presets (plus custom allowed)
 DEFAULT_DEMAND_TYPES = [
@@ -61,6 +65,9 @@ class ReversePromptRequest(BaseModel):
     end_sec: float = Field(default=15.0, gt=0.5, le=180.0)
     packaging_noun: str = Field(default="药盒", max_length=32)
     unit_noun: str = Field(default="胶囊", max_length=32)
+    product_desc: str = Field(default="", max_length=500)
+    pain_point: str = Field(default="", max_length=300)
+    environment_setting: str = Field(default="", max_length=300)
     extra_instruction: str = Field(default="", max_length=500)
 
 
@@ -68,14 +75,16 @@ class AdaptPromptsRequest(BaseModel):
     base_prompt: str = Field(min_length=5)
     product_id: int
     count: int = Field(default=3, ge=1, le=12)
-    vary_dimensions: list[str] = Field(default_factory=lambda: ["人物动作", "拍摄背景", "光线环境"])
+    mode: str = Field(default="differentiated", pattern="^(faithful_first|differentiated)$")
+    vary_dimensions: list[str] = Field(default_factory=lambda: ["文案表达"])
 
 
 class DispatchCreateRequest(BaseModel):
     demand_date: date | None = None
     product_id: int | None = None
     project_name: str = Field(min_length=1, max_length=128)
-    video_link: str = Field(min_length=1, max_length=512)
+    material_keyword: str | None = Field(default=None, max_length=64)
+    video_link: str = Field(default="", max_length=512)
     video_attachment_key: str | None = None
     image_keys: list[str] = Field(default_factory=list)
     demand_type: str = Field(default="按文案框架剪", min_length=1, max_length=64)
@@ -89,7 +98,8 @@ class DispatchCreateRequest(BaseModel):
 
 class DispatchUpdateRequest(BaseModel):
     project_name: str | None = Field(default=None, min_length=1, max_length=128)
-    video_link: str | None = Field(default=None, min_length=1, max_length=512)
+    material_keyword: str | None = Field(default=None, max_length=64)
+    video_link: str | None = Field(default=None, max_length=512)
     video_attachment_key: str | None = None
     image_keys: list[str] | None = None
     demand_type: str | None = Field(default=None, min_length=1, max_length=64)
@@ -108,18 +118,26 @@ class AssignmentSubmitRequest(BaseModel):
 class AssignmentReviewRequest(BaseModel):
     review_status: str | None = Field(default=None, pattern="^(pending|approved|rework)$")
     review_note: str | None = None
-    audit_status: str | None = Field(default=None, pattern="^(|all_passed|half_passed|rejected)$")
+    review_screenshot_keys: list[str] | None = None
+    audit_status: str | None = Field(default=None, pattern="^(|passed|rejected|all_passed|half_passed)$")
     audit_reject_reason: str | None = None
 
 
 class DispatchUploadUrlRequest(BaseModel):
-    kind: str = Field(default="image", pattern="^(image|video_attachment)$")
+    kind: str = Field(default="image", pattern="^(image|video_attachment|review_screenshot)$")
     filename: str = Field(min_length=1, max_length=200)
     content_type: str = Field(default="image/png", max_length=100)
 
 
 def _serialize_assignment(a: DispatchAssignment, assets_map: dict[int, Asset]) -> dict:
     out_asset = assets_map.get(a.output_asset_id or -1)
+    idle_hours: float | None = None
+    is_idle_warning = False
+    if a.progress_status == "completed" and a.review_status == "pending" and a.downloaded_at is None and a.submitted_at:
+        now_utc = datetime.now(timezone.utc)
+        sub_dt = a.submitted_at if a.submitted_at.tzinfo else a.submitted_at.replace(tzinfo=timezone.utc)
+        idle_hours = round((now_utc - sub_dt).total_seconds() / 3600.0, 1)
+        is_idle_warning = idle_hours >= float(get_settings().idle_warning_hours)
     return {
         "id": a.id,
         "order_id": a.order_id,
@@ -141,9 +159,15 @@ def _serialize_assignment(a: DispatchAssignment, assets_map: dict[int, Asset]) -
         ),
         "review_status": a.review_status,
         "review_note": a.review_note,
+        "review_screenshot_keys": a.review_screenshot_keys or [],
+        "review_screenshot_urls": [storage.generate_preview_url(k) for k in (a.review_screenshot_keys or [])],
+        "ai_review_result": a.ai_review_result,
         "audit_status": a.audit_status,
         "audit_reject_reason": a.audit_reject_reason,
         "submitted_at": a.submitted_at,
+        "downloaded_at": a.downloaded_at,
+        "idle_hours": idle_hours,
+        "is_idle_warning": is_idle_warning,
     }
 
 
@@ -152,13 +176,16 @@ def _serialize_order(
     assignments: list[DispatchAssignment],
     assets_map: dict[int, Asset],
 ) -> dict:
+    serialized_assigns = [_serialize_assignment(a, assets_map) for a in assignments]
     return {
         "id": o.id,
+        "group_name": o.group_name,
         "demand_date": o.demand_date.isoformat(),
         "operator_id": o.operator_id,
         "operator_name": o.operator_name,
         "product_id": o.product_id,
         "project_name": o.project_name,
+        "material_keyword": o.material_keyword,
         "video_link": o.video_link,
         "video_attachment_key": o.video_attachment_key,
         "video_attachment_url": (
@@ -172,7 +199,8 @@ def _serialize_order(
         "remark": o.remark,
         "priority_stars": o.priority_stars,
         "source_asset_id": o.source_asset_id,
-        "assignments": [_serialize_assignment(a, assets_map) for a in assignments],
+        "has_idle_warning": any(a["is_idle_warning"] for a in serialized_assigns),
+        "assignments": serialized_assigns,
         "created_at": o.created_at,
     }
 
@@ -259,15 +287,20 @@ async def reverse_engineer_viral_clip_prompt(
         sys_prompt = (
             "你是资深短视频广告分镜反推专家（替代 NovaTV）。请严格输出 JSON 对象：{\"prompt\": \"...\"}。\n"
             "必须严格遵守以下硬规则：\n"
-            "1. 开头第一句必须写明：全程不要字幕，不要配乐，视频比例9:16，画面自然连贯，严禁人物手势变形、产品包装走形或画面穿帮。\n"
-            f"2. 按 0-5S / 5-10S / 10-{span}S 格式分段，每段把人物台词、表情动作、场景细节、机位视角合并为一段紧凑描述。\n"
-            f"3. 视频中涉及的产品外包装统称为「{pack_noun}」，颗粒/贴剂统称为「{unit_noun}」。\n"
-            "4. 若画面有颜色、形态或使用前后效果变化，必须重点描述变化前与变化后的具体视觉细节。\n"
-            "5. 严禁输出任何屏幕字幕文字指令，禁止穿帮与手指畸形描述。"
+            "1. 开头第一句必须写明：全程不要字幕，不要配乐，视频比例9:16，口型同步、普通话自然表达，严禁人物手势变形、产品包装走形或画面穿帮。\n"
+            "2. 必须明确写出【产品描述】【痛点】【环境设定】三大核心要素。\n"
+            f"3. 按 0-5S / 5-10S / 10-{span}S 格式分段，每段把人物台词、表情动作、场景细节、机位视角合并为一段紧凑描述。\n"
+            f"4. 视频中涉及的产品外包装统称为「{pack_noun}」，颗粒/贴剂统称为「{unit_noun}」。\n"
+            "5. 若画面有颜色、形态或使用前后效果变化，必须重点描述变化前与变化后的具体视觉细节。\n"
+            "6. 严禁输出任何屏幕字幕文字指令，禁止穿帮与手指畸形描述。"
         )
         user_prompt = (
             f"请分析这组来自《{asset.title}》（截取 {payload.start_sec:.0f}-{payload.end_sec:.0f}S）的关键帧，"
-            f"输出可直接用于 9:16 15s AI 视频生成的反推分镜提示词。补充要求：{payload.extra_instruction or '无'}"
+            f"输出可直接用于 9:16 15s AI 视频生成的反推分镜提示词。\n"
+            f"产品描述：{payload.product_desc or '按画面实物包装与形态描述'}\n"
+            f"核心痛点：{payload.pain_point or '按画面表现的困扰/痛点提炼'}\n"
+            f"环境设定：{payload.environment_setting or '按原片实景光线与环境描述'}\n"
+            f"补充要求：{payload.extra_instruction or '无'}"
         )
         parsed, meta = await chat_vision_json(sys_prompt, user_prompt, keyframes_b64)
         if isinstance(parsed, dict) and parsed.get("prompt"):
@@ -277,9 +310,15 @@ async def reverse_engineer_viral_clip_prompt(
     if not prompt_text:
         t1 = max(3, span // 3)
         t2 = max(t1 + 3, (span * 2) // 3)
+        p_desc = payload.product_desc.strip() or f"外观清晰的「{pack_noun}」与「{unit_noun}」"
+        p_pain = payload.pain_point.strip() or "日常久坐/换季反复不适的真实困扰痛点"
+        p_env = payload.environment_setting.strip() or "明亮自然光线的写实居家客厅环境，背景整洁无杂物"
         prompt_text = (
             f"生成一段视频 9:16 {span}s {ANTI_DISTORTION_LOCK}\n"
-            f"0-{t1}S：固定中近景写实视角，明亮自然居家客厅环境，一位神情困扰的中年主角对着镜头展示痛点状态并开口说出引入台词，身体姿态自然，背景整洁无杂物。\n"
+            f"【产品描述】{p_desc}\n"
+            f"【核心痛点】{p_pain}\n"
+            f"【环境设定】{p_env}\n"
+            f"0-{t1}S：固定中近景写实视角，在{p_env}中，一位神情困扰的中年主角围绕「{p_pain}」向镜头开口说出普通话引入台词（口型同步自然）。\n"
             f"{t1}-{t2}S：镜头平稳推近至手部特写，主角自然拿起外观清晰的「{pack_noun}」（严格保持参考图长方盒外观与配色不变形），平稳取出「{unit_noun}」并配合口播演示日常使用动作，手指自然不穿帮。\n"
             f"{t2}-{span}S：切回中景，主角展示使用后的轻松舒展对比状态（前后神态与动作变化明显自然），自然手持「{pack_noun}」正对镜头收尾。"
         )
@@ -362,19 +401,24 @@ async def adapt_prompts_by_operator_product(
 
     if is_live_llm_enabled():
         taboo_hint = "、".join(t.taboo_phrase for t in taboos[:30]) or "无"
+        mode_rule = (
+            "首次复刻模式：最大程度保留原片的镜头结构、动作与环境设定，仅精准替换为目标产品信息与合规文案。"
+            if payload.mode == "faithful_first"
+            else f"差异化裂变模式：围绕运营勾选的维度（{'、'.join(payload.vary_dimensions or ['文案表达'])}）生成明显区分的变体，其余保持稳定。"
+        )
         sys_p = (
             "你是大健康广告提示词合规裂变专家。严格输出 JSON 数组，每项含 "
             "{\"title\": \"...\", \"diff_tag\": \"...\", \"prompt\": \"...\"}。\n"
             "硬要求：\n"
             "1. 必须把原提示词中的产品与用法替换为指定产品档案描述，首句保留「全程不要字幕」。\n"
-            "2. 必须严格锁定产品外观与人物动作自然不走形、不穿帮、无多余手指。\n"
-            "3. 每条变体必须在动作、背景、环境或人物穿搭上有明显差异化。\n"
+            "2. 必须严格锁定产品外观与人物动作自然不走形、不穿帮、无多余手指，口型同步、普通话。\n"
+            f"3. {mode_rule}\n"
             f"4. 严禁出现以下公用违规禁忌词：{taboo_hint}。"
         )
         user_p = (
             f"原反推提示词：\n{payload.base_prompt}\n\n"
             f"目标产品档案：\n{product_anchor}\n\n"
-            f"请生成 {payload.count} 条差异化提示词，差异维度：{'、'.join(payload.vary_dimensions)}。"
+            f"请生成 {payload.count} 条提示词，模式：{payload.mode}，改动维度：{'、'.join(payload.vary_dimensions or ['文案表达'])}。"
         )
         parsed, meta = await chat_json(sys_p, user_p, temperature=0.45)
         if isinstance(parsed, list) and parsed:
@@ -400,19 +444,29 @@ async def adapt_prompts_by_operator_product(
         base_clean = payload.base_prompt.replace("药盒", f"{product.name}{product.packaging_noun}").replace(
             "胶囊", product.unit_noun
         )
+        dims_label = "、".join(payload.vary_dimensions or ["文案表达"])
         for idx in range(1, payload.count + 1):
             bg, act, role = scene_pool[(idx - 1) % len(scene_pool)]
-            composed = (
-                f"全程不要字幕。{product_anchor}\n"
-                f"【差异化设定 #{idx}】人物：{role}；环境背景：{bg}；核心动作：{act}。\n"
-                f"{base_clean}"
-            )
+            if payload.mode == "faithful_first":
+                composed = (
+                    f"全程不要字幕。{product_anchor}\n"
+                    f"【首次复刻 #{idx}】保留原片结构与景别，替换目标产品与合规文案。\n"
+                    f"{base_clean}"
+                )
+                dtag = "首次复刻（原片结构为主）"
+            else:
+                composed = (
+                    f"全程不要字幕。{product_anchor}\n"
+                    f"【差异化设定 #{idx}（{dims_label}）】人物：{role}；环境背景：{bg}；核心动作：{act}。\n"
+                    f"{base_clean}"
+                )
+                dtag = f"{dims_label} · {bg}"
             clean_p, hits = _sanitize_with_taboos(composed)
             variants.append(
                 {
                     "index": idx,
-                    "title": f"{product.name}-差异化提示词#{idx}",
-                    "diff_tag": f"{bg} · {act[:10]}",
+                    "title": f"{product.name}-{'复刻' if payload.mode == 'faithful_first' else '裂变'}提示词#{idx}",
+                    "diff_tag": dtag,
                     "prompt": clean_p,
                     "taboo_hits": hits,
                 }
@@ -431,6 +485,7 @@ async def adapt_prompts_by_operator_product(
 @router.get("")
 async def list_dispatch_orders(
     scope: str = Query(default="mine", pattern="^(mine|all)$"),
+    group_name: str | None = Query(default=None),
     operator_id: int | None = Query(default=None),
     project_name: str | None = Query(default=None),
     demand_type: str | None = Query(default=None),
@@ -438,10 +493,10 @@ async def list_dispatch_orders(
     db: AsyncSession = Depends(get_db),
 ) -> list[dict]:
     """
-    1:1 Feishu Operator Dispatch Table listing:
-    - Admin: sees all team orders (or filtered by operator_id).
-    - Operator: sees own orders by default (can pass scope=all to inspect team table).
-    - Editor: sees ONLY orders explicitly assigned to them (no open claim hall!).
+    1:1 Feishu Operator Dispatch Table listing (strict group isolation):
+    - Admin: sees all team orders (optionally filtered by group_name / operator_id).
+    - Operator: strictly isolated to own group_name (cannot view other groups!).
+    - Editor: sees ONLY orders explicitly assigned to them.
     """
     stmt = select(DispatchOrder).where(DispatchOrder.team_id == current_user.team_id)
 
@@ -457,11 +512,13 @@ async def list_dispatch_orders(
             return []
         stmt = stmt.where(DispatchOrder.id.in_(my_order_ids))
     elif current_user.role == UserRole.OPERATOR.value:
+        # Strict group isolation: operators NEVER view other groups' dispatch orders
+        stmt = stmt.where(DispatchOrder.group_name == current_user.group_name)
         if scope == "mine":
             stmt = stmt.where(DispatchOrder.operator_id == current_user.id)
-        elif operator_id is not None:
-            stmt = stmt.where(DispatchOrder.operator_id == operator_id)
     else:
+        if group_name and group_name.strip():
+            stmt = stmt.where(DispatchOrder.group_name == group_name.strip())
         if operator_id is not None:
             stmt = stmt.where(DispatchOrder.operator_id == operator_id)
 
@@ -509,7 +566,15 @@ async def create_dispatch_order(
     current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Create a 1:1 Feishu DispatchOrder and dynamically spawn per-editor assignment rows."""
+    """Create a 1:1 Feishu DispatchOrder with strict same-group dispatch guard & urgent notifications."""
+    demand_type = payload.demand_type.strip()
+    video_link = (payload.video_link or "").strip()
+    if not video_link and demand_type not in OPTIONAL_LINK_DEMAND_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="非 AI待爆开头/纯文案开头 类型必须填写视频链接或编号",
+        )
+
     unique_editor_ids = list(dict.fromkeys(payload.editor_ids))
     u_res = await db.execute(
         select(User).where(
@@ -523,17 +588,32 @@ async def create_dispatch_order(
     if missing:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"指派剪辑不存在：{missing}")
 
+    # Strict no cross-group dispatch for operators
+    if current_user.role == UserRole.OPERATOR.value:
+        cross_group = [
+            f"{editors_map[eid].display_name}({editors_map[eid].group_name})"
+            for eid in unique_editor_ids
+            if editors_map[eid].group_name != current_user.group_name
+        ]
+        if cross_group:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"严禁跨组派单！当前为「{current_user.group_name}」，不能派给：{', '.join(cross_group)}",
+            )
+
     order = DispatchOrder(
         team_id=current_user.team_id,
+        group_name=current_user.group_name,
         demand_date=payload.demand_date or date.today(),
         operator_id=current_user.id,
         operator_name=current_user.display_name or current_user.username,
         product_id=payload.product_id,
         project_name=payload.project_name.strip(),
-        video_link=payload.video_link.strip(),
+        material_keyword=(payload.material_keyword or "").strip() or None,
+        video_link=video_link,
         video_attachment_key=payload.video_attachment_key,
         image_keys=payload.image_keys,
-        demand_type=payload.demand_type.strip(),
+        demand_type=demand_type,
         primary_symptom=(payload.primary_symptom or "").strip() or None,
         script_text=payload.script_text,
         remark=(payload.remark or "").strip() or None,
@@ -555,6 +635,18 @@ async def create_dispatch_order(
         )
         db.add(a)
         assigns.append(a)
+
+    if payload.priority_stars >= 5:
+        await create_and_push_notification(
+            db=db,
+            team_id=current_user.team_id,
+            recipient_ids=unique_editor_ids,
+            event_type="urgent_order",
+            title=f"★★★★★ 5星特急分单 #{order.id}：{order.project_name}",
+            content=f"{order.operator_name}（{order.group_name}）派发了特急单「{order.demand_type}」，请优先处理。",
+            related_type="dispatch_order",
+            related_id=order.id,
+        )
 
     await db.commit()
     await db.refresh(order)
@@ -692,16 +784,111 @@ async def editor_submit_dispatch_output(
         assets_map[out_asset.id] = out_asset
 
     today_str = date.today().strftime("%Y%m%d")
+    safe_kw = re.sub(r"[\\/:*?\"<>|\s]+", "", (order.material_keyword or order.demand_type or "素材"))[:18]
     safe_proj = re.sub(r"[\\/:*?\"<>|\s]+", "", order.project_name)[:24]
-    safe_op = re.sub(r"[\\/:*?\"<>|\s]+", "", order.operator_name)[:16]
     safe_ed = re.sub(r"[\\/:*?\"<>|\s]+", "", assign.editor_name)[:16]
-    assign.output_filename = f"{today_str}-{safe_proj}-{safe_op}-{safe_ed}-{order.id}.mp4"
+    # Final frozen naming standard: 分单号-素材关键字-产品名-日期-剪辑名.mp4
+    assign.output_filename = f"{order.id}-{safe_kw}-{safe_proj}-{today_str}-{safe_ed}.mp4"
     assign.progress_status = "completed"
     assign.review_status = "pending"
     assign.submitted_at = datetime.now(timezone.utc)
+    assign.downloaded_at = None
+
+    await create_and_push_notification(
+        db=db,
+        team_id=current_user.team_id,
+        recipient_ids=[order.operator_id],
+        event_type="output_submitted",
+        title=f"剪辑已交片待审片：#{order.id} {order.project_name}",
+        content=f"{assign.editor_name} 已提交成片 {assign.output_filename}，请前往分单表审片验收。",
+        related_type="dispatch_order",
+        related_id=order.id,
+    )
+
     await db.commit()
     await db.refresh(assign)
     return _serialize_assignment(assign, assets_map)
+
+
+@router.post("/{order_id}/assignments/{assignment_id}/mark-downloaded")
+async def mark_assignment_downloaded(
+    order_id: int,
+    assignment_id: int,
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Record operator download timestamp (clears 48h idle warning)."""
+    a_res = await db.execute(
+        select(DispatchAssignment).where(
+            DispatchAssignment.id == assignment_id,
+            DispatchAssignment.order_id == order_id,
+            DispatchAssignment.team_id == current_user.team_id,
+        )
+    )
+    assign = a_res.scalar_one_or_none()
+    if assign is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指派进度记录不存在")
+    assign.downloaded_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(assign)
+    assets_map: dict[int, Asset] = {}
+    if assign.output_asset_id:
+        as_res = await db.execute(select(Asset).where(Asset.id == assign.output_asset_id))
+        oa = as_res.scalar_one_or_none()
+        if oa:
+            assets_map[oa.id] = oa
+    return _serialize_assignment(assign, assets_map)
+
+
+@router.post("/{order_id}/assignments/{assignment_id}/ai-review")
+async def run_ai_review_placeholder(
+    order_id: int,
+    assignment_id: int,
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Phase-2 AI auto-review hook (currently records structured pre-check placeholder alongside manual review)."""
+    o_res = await db.execute(
+        select(DispatchOrder).where(
+            DispatchOrder.id == order_id,
+            DispatchOrder.team_id == current_user.team_id,
+        )
+    )
+    order = o_res.scalar_one_or_none()
+    if order is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="分单记录不存在")
+    a_res = await db.execute(
+        select(DispatchAssignment).where(
+            DispatchAssignment.id == assignment_id,
+            DispatchAssignment.order_id == order.id,
+        )
+    )
+    assign = a_res.scalar_one_or_none()
+    if assign is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指派进度记录不存在")
+
+    t_res = await db.execute(
+        select(ComplianceTaboo).where(
+            ComplianceTaboo.team_id == current_user.team_id,
+            ComplianceTaboo.product_name.in_([order.project_name, "通用"]),
+        )
+    )
+    taboo_hits = [
+        t.taboo_phrase for t in t_res.scalars().all() if t.taboo_phrase and t.taboo_phrase in (order.script_text or "")
+    ]
+    assign.ai_review_result = {
+        "mode": "phase2_placeholder",
+        "status": "warning" if taboo_hits else "manual_review_ready",
+        "script_taboo_hits": taboo_hits,
+        "checks": [
+            {"item": "脚本文案公用禁忌词预检", "passed": len(taboo_hits) == 0, "detail": taboo_hits or "未命中"},
+            {"item": "画面/口型/广审图 AI 模型自动审片", "passed": None, "detail": "已预留二期自动模型审片接口，一期以人工在线审片为主"},
+        ],
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.commit()
+    await db.refresh(assign)
+    return {"assignment_id": assign.id, "ai_review_result": assign.ai_review_result}
 
 
 @router.post("/{order_id}/assignments/{assignment_id}/review")
@@ -713,8 +900,8 @@ async def operator_review_and_audit_assignment(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """
-    Operator accepts/reworks editor output & backfills ad audit result (all_passed / half_passed / rejected).
-    Any filled `audit_reject_reason` is automatically split & deduplicated into shared `compliance_taboos`!
+    Operator online review (accept / rework with mandatory reason + frame screenshots) &
+    simplified ad audit backfill (passed / rejected).
     """
     o_res = await db.execute(
         select(DispatchOrder).where(
@@ -738,16 +925,37 @@ async def operator_review_and_audit_assignment(
     if assign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指派进度记录不存在")
 
+    if payload.review_status == "rework":
+        if not (payload.review_note and payload.review_note.strip()):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="打回返工时必须填写具体问题描述（可附问题截图）",
+            )
+
     if payload.review_status is not None:
         assign.review_status = payload.review_status
         if payload.review_status == "rework":
             assign.progress_status = "in_progress"
     if payload.review_note is not None:
         assign.review_note = payload.review_note.strip() or None
+    if payload.review_screenshot_keys is not None:
+        assign.review_screenshot_keys = payload.review_screenshot_keys
     if payload.audit_status is not None:
         assign.audit_status = payload.audit_status
     if payload.audit_reject_reason is not None:
         assign.audit_reject_reason = payload.audit_reject_reason.strip() or None
+
+    if payload.review_status == "rework":
+        await create_and_push_notification(
+            db=db,
+            team_id=current_user.team_id,
+            recipient_ids=[assign.editor_id],
+            event_type="rework_requested",
+            title=f"成片被打回返工：#{order.id} {order.project_name}",
+            content=f"{order.operator_name} 审片打回：{assign.review_note}（附图 {len(assign.review_screenshot_keys or [])} 张）",
+            related_type="dispatch_order",
+            related_id=order.id,
+        )
 
     harvested_taboos: list[str] = []
     if payload.audit_reject_reason and payload.audit_reject_reason.strip():
