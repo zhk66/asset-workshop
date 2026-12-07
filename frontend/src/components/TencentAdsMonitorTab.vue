@@ -1,26 +1,43 @@
 <template>
   <div class="ads-monitor">
-    <!-- Data-Dense Dashboard KPI Summary Strip -->
+    <!-- Data-Dense Dashboard KPI Summary Strip (4 Transition Alerts) -->
     <div class="kpi-strip">
       <div class="kpi-card kpi-danger">
-        <div class="kpi-label">实时拒审记录</div>
-        <div class="kpi-value">{{ rejTotal }}</div>
-        <div class="kpi-sub">支持按 UID / DCID / 违规秒数秒级定位</div>
+        <div class="kpi-label">P0 主体拒审红灯（驳回率 &gt; 30%）</div>
+        <div class="kpi-value">{{ alertsSummary?.p0_subject_count ?? 0 }} 个主体</div>
+        <div class="kpi-sub">总拒审 {{ rejTotal }} 条 · Top: {{ topReasonLabel }}</div>
       </div>
       <div class="kpi-card kpi-warning">
-        <div class="kpi-label">最高频拒审点</div>
-        <div class="kpi-value kpi-value-text" :title="topReasonLabel">{{ topReasonLabel }}</div>
-        <div class="kpi-sub">{{ topReasonShare }}</div>
+        <div class="kpi-label">ROI 低于保本线预警</div>
+        <div class="kpi-value">{{ alertsSummary?.roi_below_count ?? 0 }} 条创意</div>
+        <div class="kpi-sub">默认保本线 {{ alertsSummary?.default_break_even_roi ?? 1.5 }}（可按我的产品库配置）</div>
+      </div>
+      <div class="kpi-card kpi-success">
+        <div class="kpi-label">起量爆款（日耗 ≥ ¥3000）</div>
+        <div class="kpi-value">{{ alertsSummary?.hot_over_3000_count ?? 0 }} 条</div>
+        <div class="kpi-sub">当前页平均 ROI {{ avgMetricsRoi.toFixed(2) }} · 支持一键裂变分单</div>
       </div>
       <div class="kpi-card kpi-primary">
         <div class="kpi-label">当前页累计消耗</div>
         <div class="kpi-value">¥ {{ totalMetricsCost.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</div>
-        <div class="kpi-sub">已监控 {{ metTotal }} 条投放创意台账</div>
+        <div class="kpi-sub">已监控 {{ metTotal }} 条投放创意 · {{ autoRefresh ? "30s 自动轮询" : "手动刷新" }}</div>
       </div>
-      <div class="kpi-card kpi-success">
-        <div class="kpi-label">当前页平均 ROI</div>
-        <div class="kpi-value">{{ avgMetricsRoi.toFixed(2) }}</div>
-        <div class="kpi-sub">{{ autoRefresh ? "30s 自动轮询监控中" : "手动刷新模式" }}</div>
+    </div>
+
+    <!-- 起量爆款一键发起裂变分单条（单素材日耗 >= 3000 自动高亮） -->
+    <div v-if="alertsSummary?.hot_creatives_over_3000?.length" class="hot-fission-bar">
+      <div class="hot-head">
+        <el-tag type="success" effect="dark" size="small">起量爆款 · 日耗 ≥ ¥3000</el-tag>
+        <span style="font-size: 12px; color: #166534">建议立即发起裂变迭代分单</span>
+      </div>
+      <div class="hot-chips">
+        <div v-for="h in alertsSummary.hot_creatives_over_3000.slice(0, 5)" :key="h.creative_id" class="hot-chip">
+          <span>
+            <strong>{{ h.component_name }}</strong>
+            （日耗 ¥{{ h.max_daily_cost }} / ROI {{ h.roi }}）
+          </span>
+          <el-button size="small" type="success" @click="emit('fission-dispatch', h)">一键发起裂变分单</el-button>
+        </div>
       </div>
     </div>
 
@@ -273,7 +290,10 @@ import * as echarts from "echarts";
 import { ElMessage } from "element-plus";
 import { apiRequest } from "../api/client";
 
+const emit = defineEmits<{ (e: "fission-dispatch", item: any): void }>();
+
 const subTab = ref("rejections");
+const alertsSummary = ref<any | null>(null);
 const autoRefresh = ref(false);
 let pollTimer: number | null = null;
 
@@ -510,8 +530,16 @@ function toggleAutoRefresh(enabled: boolean) {
   }
 }
 
+async function loadAlertsSummary() {
+  try {
+    alertsSummary.value = await apiRequest<any>("/ads/alerts-summary");
+  } catch {
+    alertsSummary.value = null;
+  }
+}
+
 onMounted(async () => {
-  await Promise.all([loadRejections(), loadMetrics()]);
+  await Promise.all([loadRejections(), loadMetrics(), loadAlertsSummary()]);
 });
 
 onBeforeUnmount(() => {
@@ -584,6 +612,34 @@ onBeforeUnmount(() => {
   border: 1px solid #e2e8f0;
   border-radius: 10px;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+.hot-fission-bar {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  background: #f0fdf4;
+  border: 1px solid #86efac;
+  border-radius: 10px;
+}
+.hot-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.hot-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.hot-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #ffffff;
+  border: 1px solid #bbf7d0;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
 }
 .toolbar-row {
   display: flex;

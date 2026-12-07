@@ -1,15 +1,18 @@
 <template>
   <div>
     <el-alert
-      title="剪辑专属工作台（支持领单/抢单 + 自主上传整理与自主混剪制作）"
+      title="剪辑专属工作台（按派单运营独立分池 · 严禁跨运营混用）"
       type="success"
-      description="并发幂等锁保护已开启（同一源素材最多 2 人同时制作）；同时可直接自主整理片段、提取 BGM 或发起自己的 A–G 混剪批次。运营投放/拒审数据已严格隔离。"
+      description="请在「我的派单列表」按派单运营查看指派任务并交片，提交成片后将自动按规范命名并把运营分单表进度置为「已完成」。"
       show-icon
       :closable="false"
-      style="margin-bottom: 16px"
+      style="margin-bottom: 14px"
     />
 
     <el-tabs v-model="tab" class="sidebar-driven-tabs" @tab-change="onTabChange">
+      <el-tab-pane label="我的派单列表（按运营分组）" name="my_dispatches">
+        <DispatchOrderTableTab mode="editor" />
+      </el-tab-pane>
       <el-tab-pane label="开放任务大厅（抢单 · 星级高置顶）" name="open_pool">
         <el-table :data="tasks" stripe>
           <el-table-column label="紧急度" width="115">
@@ -302,6 +305,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { apiRequest } from "../api/client";
 import { useAuthStore } from "../stores/auth";
+import DispatchOrderTableTab from "../components/DispatchOrderTableTab.vue";
 import EditorReplicationTab from "../components/EditorReplicationTab.vue";
 import LongVideoSplitterTab from "../components/LongVideoSplitterTab.vue";
 import ViralBreakdownTab from "../components/ViralBreakdownTab.vue";
@@ -312,7 +316,7 @@ const router = useRouter();
 const auth = useAuthStore();
 const canManageTasks = computed(() => auth.role === "admin" || auth.role === "operator");
 
-const tab = ref(String(route.query.tab || "open_pool"));
+const tab = ref(String(route.query.tab || "my_dispatches"));
 const focusAssetId = ref<number | null>(null);
 const editorBreakdownRef = ref<InstanceType<typeof ViralBreakdownTab> | null>(null);
 const editorBgmsMap = reactive<Record<number, any[]>>({});

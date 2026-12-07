@@ -9,6 +9,7 @@ from app.core.database import get_db
 from app.core.security import require_roles
 from app.models.ad import AdDailyMetric, AdRejectLog
 from app.models.auth import Team, User, UserRole
+from app.models.workflow_v2 import OperatorProduct
 from app.services.tencent_ads import (
     build_and_archive_daily_report,
     import_tencent_metrics_csv,
@@ -381,3 +382,134 @@ async def get_creative_daily_trend(
         }
         for r in rows
     ]
+
+
+@router.get("/alerts-summary")
+async def get_operator_four_alerts(
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """
+    Phase V2-M1 Operator Dashboard 4-Alert Summary:
+      1. Project ROI vs operator's private `break_even_roi`
+      2. Subject / Account reject ratio > 30% (P0 alert)
+      3. Hot creatives with single-day cost >= 3000 RMB (1-click Fission Dispatch)
+      4. Top reject reasons
+    """
+    # 1. Operator's private product break-even ROI thresholds
+    p_stmt = select(OperatorProduct).where(OperatorProduct.team_id == current_user.team_id)
+    if current_user.role != UserRole.ADMIN.value:
+        p_stmt = p_stmt.where(OperatorProduct.owner_id == current_user.id)
+    products = list((await db.execute(p_stmt)).scalars().all())
+    default_break_even = products[0].break_even_roi if products else 1.5
+
+    # Load recent metrics & rejects
+    m_res = await db.execute(
+        select(
+            AdDailyMetric.creative_id,
+            func.max(AdDailyMetric.component_name).label("component_name"),
+            func.max(AdDailyMetric.account_uid).label("account_uid"),
+            func.max(AdDailyMetric.stat_date).label("latest_date"),
+            func.sum(AdDailyMetric.cost).label("total_cost"),
+            func.max(AdDailyMetric.cost).label("max_daily_cost"),
+            func.sum(AdDailyMetric.revenue).label("total_revenue"),
+            func.avg(AdDailyMetric.roi).label("avg_roi"),
+        )
+        .where(AdDailyMetric.team_id == current_user.team_id)
+        .group_by(AdDailyMetric.creative_id)
+    )
+    metric_rows = m_res.all()
+
+    hot_creatives: list[dict] = []
+    roi_below_line: list[dict] = []
+    acct_total_creatives: dict[str, int] = {}
+
+    for r in metric_rows:
+        uid = r.account_uid or "未知主体"
+        acct_total_creatives[uid] = acct_total_creatives.get(uid, 0) + 1
+        cost = float(r.total_cost or 0)
+        rev = float(r.total_revenue or 0)
+        roi = round(rev / cost, 2) if cost > 0 and rev > 0 else round(float(r.avg_roi or 0), 2)
+        cname = r.component_name or r.creative_id or "未命名创意"
+
+        matched_prod = next((p for p in products if p.name and p.name in cname), None)
+        be_roi = matched_prod.break_even_roi if matched_prod else default_break_even
+
+        if float(r.max_daily_cost or 0) >= 3000.0:
+            hot_creatives.append(
+                {
+                    "creative_id": r.creative_id,
+                    "component_name": cname,
+                    "account_uid": uid,
+                    "max_daily_cost": round(float(r.max_daily_cost or 0), 2),
+                    "roi": roi,
+                    "product_name": matched_prod.name if matched_prod else "",
+                }
+            )
+        if cost > 0 and roi < be_roi:
+            roi_below_line.append(
+                {
+                    "creative_id": r.creative_id,
+                    "component_name": cname,
+                    "product_name": matched_prod.name if matched_prod else "默认项目",
+                    "roi": roi,
+                    "break_even_roi": be_roi,
+                    "cost": round(cost, 2),
+                }
+            )
+
+    hot_creatives.sort(key=lambda x: x["max_daily_cost"], reverse=True)
+    roi_below_line.sort(key=lambda x: x["cost"], reverse=True)
+
+    # 2. Subject / account reject ratio > 30% P0 check
+    rj_res = await db.execute(
+        select(
+            AdRejectLog.account_uid,
+            func.count(AdRejectLog.id).label("rej_cnt"),
+        )
+        .where(AdRejectLog.team_id == current_user.team_id)
+        .group_by(AdRejectLog.account_uid)
+    )
+    subject_alerts: list[dict] = []
+    for r in rj_res.all():
+        uid = r.account_uid or "未知账户"
+        rej_cnt = int(r.rej_cnt or 0)
+        denom = max(acct_total_creatives.get(uid, 0) + rej_cnt, 1)
+        rate = round(rej_cnt / denom, 4)
+        if rate > 0.30 and rej_cnt >= 2:
+            subject_alerts.append(
+                {
+                    "account_uid": uid,
+                    "reject_count": rej_cnt,
+                    "reject_rate": rate,
+                    "p0_alert": True,
+                }
+            )
+    subject_alerts.sort(key=lambda x: x["reject_rate"], reverse=True)
+
+    # 4. Top reject triggers
+    tr_res = await db.execute(
+        select(
+            AdRejectLog.trigger_point,
+            func.count(AdRejectLog.id).label("cnt"),
+        )
+        .where(AdRejectLog.team_id == current_user.team_id)
+        .group_by(AdRejectLog.trigger_point)
+        .order_by(func.count(AdRejectLog.id).desc())
+        .limit(8)
+    )
+    top_reasons = [
+        {"trigger_point": r.trigger_point or "其他拒审", "count": int(r.cnt or 0)}
+        for r in tr_res.all()
+    ]
+
+    return {
+        "default_break_even_roi": default_break_even,
+        "roi_below_count": len(roi_below_line),
+        "roi_below_list": roi_below_line[:10],
+        "p0_subject_count": len(subject_alerts),
+        "p0_subject_alerts": subject_alerts[:10],
+        "hot_over_3000_count": len(hot_creatives),
+        "hot_creatives_over_3000": hot_creatives[:10],
+        "top_reject_reasons": top_reasons,
+    }

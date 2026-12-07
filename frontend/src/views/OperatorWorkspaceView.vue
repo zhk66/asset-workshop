@@ -150,8 +150,24 @@
       <WorkflowCanvasTab />
     </el-tab-pane>
 
+    <el-tab-pane label="我的产品库" name="products">
+      <OperatorProductLibraryTab />
+    </el-tab-pane>
+
+    <el-tab-pane label="爆款反推 & 裂变派单" name="reverse_prompt">
+      <OperatorReversePromptTab @dispatched="onQuickDispatched" />
+    </el-tab-pane>
+
+    <el-tab-pane label="运营分单表" name="dispatches">
+      <DispatchOrderTableTab ref="dispatchTableRef" mode="operator" />
+    </el-tab-pane>
+
+    <el-tab-pane label="公用合规禁忌库" name="taboos">
+      <SharedTabooLibraryTab />
+    </el-tab-pane>
+
     <el-tab-pane label="腾讯广告实时拒审 & 消耗看板" name="ads">
-      <TencentAdsMonitorTab />
+      <TencentAdsMonitorTab @fission-dispatch="onFissionFromHotCreative" />
     </el-tab-pane>
   </el-tabs>
 
@@ -317,6 +333,10 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import { apiRequest } from "../api/client";
 import { useAuthStore, type UserInfo } from "../stores/auth";
 import LongVideoSplitterTab from "../components/LongVideoSplitterTab.vue";
+import DispatchOrderTableTab from "../components/DispatchOrderTableTab.vue";
+import OperatorProductLibraryTab from "../components/OperatorProductLibraryTab.vue";
+import OperatorReversePromptTab from "../components/OperatorReversePromptTab.vue";
+import SharedTabooLibraryTab from "../components/SharedTabooLibraryTab.vue";
 import ViralBreakdownTab from "../components/ViralBreakdownTab.vue";
 import ScriptRiskStudioTab from "../components/ScriptRiskStudioTab.vue";
 import TencentAdsMonitorTab from "../components/TencentAdsMonitorTab.vue";
@@ -325,6 +345,24 @@ import WorkflowCanvasTab from "../components/WorkflowCanvasTab.vue";
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
+const dispatchTableRef = ref<InstanceType<typeof DispatchOrderTableTab> | null>(null);
+
+function onQuickDispatched() {
+  router.push("/operator?tab=dispatches");
+  dispatchTableRef.value?.reload();
+}
+
+function onFissionFromHotCreative(hot: { creative_id: string; component_name: string; product_name?: string; max_daily_cost?: number }) {
+  router.push("/operator?tab=dispatches");
+  setTimeout(() => {
+    dispatchTableRef.value?.openCreate({
+      project_name: hot.product_name || "",
+      video_link: `${hot.component_name} (DCID:${hot.creative_id})`,
+      demand_type: "爆款裂变",
+      remark: `日耗 ¥${hot.max_daily_cost || 3000}+ 起量爆款，优先裂变迭代`,
+    });
+  }, 150);
+}
 const activeTab = ref(String(route.query.tab || "ads"));
 const keyword = ref("");
 const assetBgmsMap = reactive<Record<number, any[]>>({});

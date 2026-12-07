@@ -8,12 +8,15 @@ from app.api.v1 import (
     banned_words,
     batches,
     bgm,
+    dispatches,
     frameworks,
     health,
     media,
+    products,
     prompts,
     remix,
     scripts,
+    taboos,
     tasks,
     users,
     workflows,
@@ -23,6 +26,9 @@ api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(health.router)
 api_router.include_router(auth.router)
 api_router.include_router(users.router)
+api_router.include_router(products.router)
+api_router.include_router(dispatches.router)
+api_router.include_router(taboos.router)
 api_router.include_router(assets.router)
 api_router.include_router(analyses.router)
 api_router.include_router(frameworks.router)

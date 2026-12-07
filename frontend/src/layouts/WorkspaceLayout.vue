@@ -37,12 +37,22 @@
           </el-menu-item>
         </template>
 
-        <!-- 运营主管专属系统权限 -->
+        <!-- 运营主管专属系统权限 & 高级试验区 -->
         <template v-if="auth.role === 'admin'">
           <div class="menu-group-label">系统与权限（主管专属）</div>
           <el-menu-item index="/admin">
             <span class="nav-dot" aria-hidden="true" />
             <span class="nav-text">权限与系统总览</span>
+          </el-menu-item>
+
+          <div class="menu-group-label">高级试验区（仅超管可测）</div>
+          <el-menu-item
+            v-for="item in adminLabMenuItems"
+            :key="item.index"
+            :index="item.index"
+          >
+            <span class="nav-dot" aria-hidden="true" />
+            <span class="nav-text">{{ item.label }}</span>
           </el-menu-item>
         </template>
 
@@ -149,23 +159,24 @@ const deleteRequests = ref<any[]>([]);
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 
 const operatorMenuItems = [
-  { index: "/operator?tab=ads", label: "腾讯广告实时拒审 & 消耗看板" },
-  { index: "/operator?tab=assets", label: "素材库 & 伴随 BGM" },
-  { index: "/operator?tab=breakdown", label: "爆款拆解 & 并发混剪台" },
-  { index: "/operator?tab=long_split", label: "长片 15s 拆段 & 三轨混剪" },
-  { index: "/operator?tab=workflow_canvas", label: "Agent 工作流画布" },
-  { index: "/operator?tab=tasks_manage", label: "任务大厅（派单 / 改 / 删）" },
-  { index: "/operator?tab=scripts", label: "Prompt 脚本 & 违禁词风控" },
+  { index: "/operator?tab=ads", label: "腾讯广告实时看板" },
+  { index: "/operator?tab=products", label: "我的产品库（独立）" },
+  { index: "/operator?tab=reverse_prompt", label: "爆款反推 & 裂变派单" },
+  { index: "/operator?tab=dispatches", label: "运营分单表" },
+  { index: "/operator?tab=taboos", label: "公用合规禁忌库" },
 ];
 
 const editorMenuItems = [
-  { index: "/editor?tab=open_pool", label: "开放任务大厅（抢单）" },
-  { index: "/editor?tab=mine", label: "我的任务" },
-  { index: "/editor?tab=long_split", label: "长片 15s 拆段 & 三轨混剪" },
-  { index: "/editor?tab=breakdown", label: "爆款拆解 & 自主混剪台" },
-  { index: "/editor?tab=replicate", label: "爆款复刻 & 提示词生成" },
-  { index: "/editor?tab=my_assets", label: "素材整理 & 伴随 BGM" },
-  { index: "/editor?tab=workflow_canvas", label: "Agent 工作流画布" },
+  { index: "/editor?tab=my_dispatches", label: "我的派单列表（按运营分组）" },
+  { index: "/editor?tab=my_assets", label: "素材整理 & 分类 BGM" },
+];
+
+const adminLabMenuItems = [
+  { index: "/operator?tab=workflow_canvas", label: "Agent 工作流画布（试验）" },
+  { index: "/operator?tab=breakdown", label: "OTC 12 工位 & 旧版混剪（试验）" },
+  { index: "/operator?tab=long_split", label: "长片 15s 拆段（试验）" },
+  { index: "/operator?tab=scripts", label: "脚本风控台（试验）" },
+  { index: "/operator?tab=assets", label: "全团队原始素材库（管理）" },
 ];
 
 const activeMenuKey = computed(() => {
@@ -175,7 +186,7 @@ const activeMenuKey = computed(() => {
     return `/operator?tab=${t}`;
   }
   if (route.path === "/editor") {
-    const t = String(route.query.tab || "open_pool");
+    const t = String(route.query.tab || "my_dispatches");
     return `/editor?tab=${t}`;
   }
   return route.path;
@@ -183,6 +194,7 @@ const activeMenuKey = computed(() => {
 
 const currentSectionLabel = computed(() => {
   if (route.path === "/admin") return "系统管理";
+  if (adminLabMenuItems.some((i) => i.index === activeMenuKey.value)) return "超管试验区";
   if (route.path === "/operator") return "投放运营";
   if (route.path === "/editor") return "剪辑制作";
   return "工作台";
@@ -190,7 +202,7 @@ const currentSectionLabel = computed(() => {
 
 const currentTitle = computed(() => {
   if (route.path === "/admin") return "权限与系统总览";
-  const all = [...operatorMenuItems, ...editorMenuItems];
+  const all = [...operatorMenuItems, ...editorMenuItems, ...adminLabMenuItems];
   const matched = all.find((i) => i.index === activeMenuKey.value);
   return matched ? matched.label : String(route.meta.title || "工作台");
 });

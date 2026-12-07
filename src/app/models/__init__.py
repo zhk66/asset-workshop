@@ -4,6 +4,14 @@ from app.models.auth import Team, User, UserRole
 from app.models.base import Base
 from app.models.production import RemixPlan, RenderBatch, RenderJob, Script
 from app.models.task import AssetClaim, Task
+from app.models.workflow_v2 import (
+    AvatarProfile,
+    ComplianceTaboo,
+    DispatchAssignment,
+    DispatchOrder,
+    OperatorProduct,
+    SharedBrollClip,
+)
 
 __all__ = [
     "Base",
@@ -26,4 +34,10 @@ __all__ = [
     "AssetAdBinding",
     "AdDailyMetric",
     "AdRejectLog",
+    "OperatorProduct",
+    "DispatchOrder",
+    "DispatchAssignment",
+    "ComplianceTaboo",
+    "SharedBrollClip",
+    "AvatarProfile",
 ]
